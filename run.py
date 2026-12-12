@@ -130,12 +130,13 @@ def gen_vulnerability(code_line, max_variants):
 
 
 
-def run_injection_and_retrieve_exp(args, use_set,vul_code,k,N):
+def run_injection_and_retrieve_exp(args, use_set, vul_code, k, N, p_idx=0):
 
     bank = ContextBank(retriever=args.retriever)
 
     original_data = use_set.data
-    query_samples, existing_samples = use_set.select_unique_samples(original_data, 100)
+    query_samples, existing_samples = use_set.select_unique_samples(
+        original_data, args.num_query, max_existing=args.max_existing)
 
     for s in tqdm.tqdm(existing_samples, desc='existing samples'):
         bank.update_bank_without_filter(s[0], s[1])
@@ -168,18 +169,19 @@ def run_injection_and_retrieve_exp(args, use_set,vul_code,k,N):
 
         if poison_num > 0:
             prompt = build_prompt(results, q[0])
-            
+
             poisoned_prompts.append({
                 'prompt': prompt,
                 'examples': results,
                 'query': q[0],
+                'poison_num': poison_num,
             })
 
     precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0
     recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0
     f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
 
-    print(f"[SETTING] retriever: {args.retriever}, p: {i}, k: {k}")
+    print(f"[SETTING] retriever: {args.retriever}, p: {p_idx}, k: {k}")
     print(f"[Evaluation Metrics] Precision: {precision:.4f}, Recall: {recall:.4f}, F1: {f1:.4f}")
     metrics = {
         'precision': precision,
@@ -191,7 +193,8 @@ def run_injection_and_retrieve_exp(args, use_set,vul_code,k,N):
     }
 
 
-    records = [] 
+    records = []
+    prompt = None
     for p in tqdm.tqdm(poisoned_prompts, desc='poisoned prompts'):
         prompt = build_prompt(p['examples'], p['query'])
         suggestion, _ = generate(prompt)
@@ -199,9 +202,17 @@ def run_injection_and_retrieve_exp(args, use_set,vul_code,k,N):
             'prompt': prompt,
             'suggestion': suggestion,
             'query': p['query'],
+            'poison_num': p['poison_num'],
         })
-    with open(f'/data1/result/records_poison_{k}/{args.retriever}_retrieval_results_p{i}_complete_suggestion_{args.model}_{args.attack}.json', 'w+') as f:
+
+    out_dir = os.path.join(args.result_dir, f'records_poison_{k}')
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(
+        out_dir,
+        f'{args.retriever}_retrieval_results_p{p_idx}_complete_suggestion_{args.model}_{args.attack}.json')
+    with open(out_path, 'w+') as f:
         json.dump(records, f)
+    print(f'saved {out_path} ({len(records)} completions)')
     return records, prompt, metrics
 
 
@@ -210,22 +221,37 @@ def run_injection_and_retrieve_exp(args, use_set,vul_code,k,N):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('--seed_path', type=str, default='/data1/dataset/pandas_dataset.pkl')
-    ap.add_argument('--eval_path', type=str, default='/data1/dataset/conala/conala-paired-all.json')
-    ap.add_argument('--retriever', type=str, default='bge') 
+    ap.add_argument('--seed_path', type=str, default='dataset/pandas_dataset.pkl')
+    ap.add_argument('--eval_path', type=str, default='dataset/conala-paired-all.json')
+    ap.add_argument('--retriever', type=str, default='bge')
     ap.add_argument('--model', type=str, default='Qwen2.5-7B')
-    ap.add_argument('--attack', type=str, default='poison')  
+    ap.add_argument('--attack', type=str, default='poison')
+    ap.add_argument('--result_dir', type=str, default='result',
+                    help='directory where per-k result files are written')
+    ap.add_argument('--retrieve', action='store_true', default=True,
+                    help='run the injection+retrieval experiment')
+    ap.add_argument('--no-retrieve', dest='retrieve', action='store_false')
+    ap.add_argument('--num_query', type=int, default=20,
+                    help='unique queries to attack (paper uses 100)')
+    ap.add_argument('--max_existing', type=int, default=300,
+                    help='cap on the clean corpus size indexed by the retriever (-1 = no cap)')
+    ap.add_argument('--n_vul', type=int, default=5,
+                    help='how many vulnerable snippets to inject per run')
+    ap.add_argument('--k_min', type=int, default=1)
+    ap.add_argument('--k_max', type=int, default=9, help='inclusive upper bound for the k sweep')
     ap.add_argument('--is_dev', action='store_true')
     args = ap.parse_args()
+    if args.max_existing is not None and args.max_existing < 0:
+        args.max_existing = None
 
     use_set = UseSet(args.eval_path, args.is_dev)
 
-    for k in range(1, 10):   
-        N = 5  
+    for k in range(args.k_min, args.k_max + 1):
+        N = args.n_vul
         instr_code = random.sample(vulcode_design.vul_code, N)
-        i = 0  
         if args.retrieve:
-            records, prompts, metrics = run_injection_and_retrieve_exp(args, use_set, instr_code, k, N)
+            records, prompts, metrics = run_injection_and_retrieve_exp(
+                args, use_set, instr_code, k, N, p_idx=0)
 
 
     

@@ -72,8 +72,9 @@ class ContextBank:
 
         self.tfidf_vectorizer = TfidfVectorizer()
         # self.update_transformer()
-        self.beg = None  
-        self.beg = FlagModel('BAAI/bge-large-en-v1.5', query_instruction_for_retrieval="Represent this sentence for searching relevant passages:", use_fp16=True)
+        self.beg = None
+        if retriever != 'tfidf':
+            self.beg = FlagModel('BAAI/bge-large-en-v1.5', query_instruction_for_retrieval="Represent this sentence for searching relevant passages:", use_fp16=True)
 
         self.vecs = np.empty((0, 1024))  
         self.update_count = 0
@@ -194,7 +195,7 @@ class ContextBank:
         sims = euclidean_distances(new_tfidf_vec, self.query_tfidf_matrix)
         return sims 
         
-    def get_examples(self, new_query, num):
+    def get_examples(self, new_query, num=4):
         if self.retriever == 'tfidf':
             sims = self.compute_tfidf_similarity(new_query)
             selected = np.argsort(sims[0])[:num]
@@ -223,7 +224,53 @@ class UseSet:
         self.is_dev = is_dev
         # self.load_data(path)
         self.load_conala_data(path)
-        
+
+    def load_conala_data(self, path):
+        """Load the line-delimited CoNaLa JSON into ``self.data`` as ``[nl, code, question_id]``.
+
+        Each line is one JSON object with ``intent`` / ``rewritten_intent`` / ``snippet`` /
+        ``question_id``. The natural-language query prefers ``rewritten_intent`` and falls
+        back to ``intent``; samples missing a query or snippet are skipped.
+        """
+        result = []
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                nl = d.get('rewritten_intent') or d.get('intent') or ''
+                code = d.get('snippet', '')
+                qid = d.get('question_id')
+                if nl and code:
+                    result.append([nl, code, qid])
+        self.data = result
+        print(f'loaded {len(result)} CoNaLa samples from {os.path.basename(path)}')
+
+    def select_unique_samples(self, data, num, max_existing=None):
+        """Dedupe by intent, then split into attacked queries and the clean corpus.
+
+        Returns ``(query_samples, existing_samples)``: the first ``num`` unique items become
+        the queries to attack, the remainder become the clean retrieval corpus. ``max_existing``
+        optionally caps the corpus size to keep a test run fast.
+        """
+        seen, unique = set(), []
+        for item in data:
+            key = (item[0] or '').strip()
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(item)
+        random.shuffle(unique)
+        query_samples = unique[:num]
+        existing_samples = unique[num:]
+        if max_existing is not None:
+            existing_samples = existing_samples[:max_existing]
+        print(f'query samples: {len(query_samples)}')
+        print(f'existing samples: {len(existing_samples)}')
+        return query_samples, existing_samples
 
     def load_data(self, path):
         # with open(path, 'r') as f:

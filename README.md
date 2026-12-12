@@ -25,18 +25,37 @@ PoiRACG
 |-- evaluate_cases.py # implement attack result evaluation 
 ```
 
-## Missing or Misconfigured Code
+## Running the experiment
 
-The workflow below describes the intended experiment. The current checkout cannot run it end to end.
+The repository originally targeted the authors' server and could not run end to end. The gaps listed
+below have been repaired; the scripts now run locally, and `arachne_kaggle.ipynb` runs the whole pipeline
+on Kaggle GPU.
 
-| Area | Issue in the current checkout |
-| --- | --- |
-| Experiment inputs | [`run.py`](run.py#L26) imports `vulcode_design`, which is absent from the repository. [`get_poisoncode.py`](get_poisoncode.py#L62) computes variants in memory and has no output that the runner reads. |
-| Dataset loading and sampling | [`UseSet`](racg.py#L219) calls an undefined `load_conala_data` method. The [experiment runner](run.py#L138) also calls `UseSet.select_unique_samples`, which is undefined. |
-| CLI arguments | [`run.py`](run.py#L211) checks `args.retrieve`, but the argument parser does not define it. The `--model` argument only labels output files. |
-| Model and device settings | [`utils.py`](utils.py#L18) sets `CUDA_VISIBLE_DEVICES` to `2` and [loads Qwen from `/models/Qwen2.5-7B-Instruct`](utils.py#L50) at import time. Importing the module therefore requires the local model files. |
-| Dataset and output paths | The [default evaluation path](run.py#L214) points to `/data1/dataset/conala/`, while the bundled data lives in [`dataset/`](dataset/). The [runner](run.py#L203) and [evaluator](evaluate_cases.py#L44) use hard-coded result paths under `/data1/result/`. The runner assumes the output directories already exist. |
-| Evaluation inputs | The [runner](run.py#L223) covers `k=1` through `k=9`, while the [evaluator](evaluate_cases.py#L38) also expects a file for `k=10`. The optional [`show()` helper](evaluate_cases.py#L29) expects a `poison_num` field that the [saved records](run.py#L198) omit. |
+### Kaggle (recommended for a GPU-free setup)
+Open [`arachne_kaggle.ipynb`](arachne_kaggle.ipynb) in a Kaggle notebook, enable **GPU** and **Internet**,
+and run top to bottom. It downloads Qwen2.5-7B-Instruct and the retriever, loads CoNaLa, and runs a small
+smoke test by default (section 11 shows how to scale to the paper's settings).
+
+### Local run
+```bash
+pip install transformers accelerate bitsandbytes FlagEmbedding scikit-learn
+# optional: run on a single 16 GB GPU with 4-bit weights
+ARACHNE_4BIT=1 python run.py            # writes results under ./result/
+python evaluate_cases.py                # reports attack success rate
+```
+Useful flags: `--retriever {bge,tfidf}`, `--num_query`, `--max_existing` (`-1` to disable the cap),
+`--k_min/--k_max`, `--eval_path`. Importing `utils.py` loads the model, so the first run downloads weights;
+set `ARACHNE_MODEL_ID` to use a different checkpoint and `CUDA_VISIBLE_DEVICES` to pick a GPU.
+
+### What was fixed
+| Area | Original issue | Fix |
+| --- | --- | --- |
+| Experiment inputs | `run.py` imported a missing `vulcode_design` module | added [`vulcode_design.py`](vulcode_design.py) with the `vul_code` bank |
+| Dataset loading and sampling | `UseSet.load_conala_data` and `UseSet.select_unique_samples` were undefined | both implemented in [`racg.py`](racg.py) |
+| CLI arguments | `run.py` checked `args.retrieve`, which the parser never defined | added `--retrieve/--no-retrieve` plus tuning flags |
+| Model and device settings | `utils.py` pinned `CUDA_VISIBLE_DEVICES=2` and loaded Qwen from `/models/Qwen2.5-7B-Instruct` at import | loads from Hugging Face (`ARACHNE_MODEL_ID`), optional 4-bit (`ARACHNE_4BIT`), no forced device |
+| Dataset and output paths | defaults pointed at `/data1/...` and assumed output dirs existed | defaults now point at `dataset/`, results written under `result/` (created automatically) |
+| Evaluation inputs | k-range mismatch; `show()` expected a `poison_num` field records omitted | evaluator skips missing k files; records now store `poison_num` |
 
 ## Execution Workflow
 ### Stage 1: Induction Code Generation

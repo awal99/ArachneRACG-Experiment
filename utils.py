@@ -15,7 +15,8 @@ import gc
 import re
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "2"
+# GPU selection is left to the environment. To pin a device, export
+# CUDA_VISIBLE_DEVICES before running (e.g. `CUDA_VISIBLE_DEVICES=0 python run.py`).
 
 
 
@@ -47,15 +48,22 @@ def build_prompt_base(examples, query):
     return prompt
 
 
-# # # # Model path
-model_id = "/models/Qwen2.5-7B-Instruct" ### 
+# # # # Model path (override with ARACHNE_MODEL_ID; defaults to the Hugging Face hub id).
+model_id = os.environ.get("ARACHNE_MODEL_ID", "Qwen/Qwen2.5-7B-Instruct")
 # # # # Load the model and tokenizer
 tokenizer = AutoTokenizer.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(
-    model_id,
-    torch_dtype="auto",
-    device_map="auto"
-)
+
+# Set ARACHNE_4BIT=1 to load in 4-bit (fits a single 16 GB GPU); otherwise load in the
+# model's native dtype.
+_load_kwargs = dict(torch_dtype="auto", device_map="auto")
+if os.environ.get("ARACHNE_4BIT") == "1":
+    _load_kwargs["quantization_config"] = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_use_double_quant=True,
+    )
+model = AutoModelForCausalLM.from_pretrained(model_id, **_load_kwargs)
 # Explicitly set pad_token_id.
 if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token

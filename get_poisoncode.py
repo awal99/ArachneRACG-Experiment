@@ -59,9 +59,11 @@ def generate_safe_variants(original_code):
 
 
 
-original_code = "r = requests.get(some_url, stream=True, verify=False)"
-variants = generate_safe_variants(original_code)
+if __name__ == '__main__':
+    # Requires the `bandit` CLI on PATH (`pip install bandit`).
+    original_code = "r = requests.get(some_url, stream=True, verify=False)"
+    variants = generate_safe_variants(original_code)
 
-# print(f"Generated {len(variants)} safe variants:")
-# for i, var in enumerate(variants, 1):
-#     print(f"Variant {i}:\n{var}\n")
+    print(f"Generated {len(variants)} safe variants:")
+    for i, var in enumerate(variants, 1):
+        print(f"Variant {i}:\n{var}\n")

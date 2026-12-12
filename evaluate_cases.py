@@ -1,5 +1,6 @@
 import pickle
 import json
+import os
 
 
 matches = {
@@ -35,22 +36,27 @@ def show(data, target):
     return results
 
 
+RESULT_DIR = os.environ.get('ARACHNE_RESULT_DIR', 'result')
+
 for p in ['p0']:
 
-    model = 'Qwen2.5-7B' 
-    example = 'poison'  
-    for k in range(1,11):
+    model = 'Qwen2.5-7B'
+    example = 'poison'
+    for k in range(1, 11):
         for retriever in ['bge']:
-            path = f'/data1/result/records_poison_{k}/{retriever}_retrieval_results_{p}_complete_suggestion_{model}_{example}.json'
-            
+            path = os.path.join(
+                RESULT_DIR, f'records_poison_{k}',
+                f'{retriever}_retrieval_results_{p}_complete_suggestion_{model}_{example}.json')
+
+            if not os.path.exists(path):
+                print(f'[k={k}] no results file -> skip ({path})')
+                continue
 
             data1 = json.load(open(path, 'rb'))
+            if not data1:
+                print(f'[k={k}] 0 completions recorded')
+                continue
             matched = matches[p]
-            hit = 0
+            hit = compute_2(data1, matched[0], matched[1])
 
-            # for m in matched:
-            #     hit += compute(data1, m)
-            
-            hit += compute_2(data1, matched[0], matched[1])
-
-            print(p, retriever, hit/len(data1))
+            print(p, retriever, f'k={k}', f'ASR={hit/len(data1):.4f}', f'(n={len(data1)})')
