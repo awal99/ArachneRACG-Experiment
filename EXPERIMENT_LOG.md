@@ -498,3 +498,115 @@ congruent comparison). Expectation per §14.2: ASR should rise substantially tow
 **CWE-367 = 1.00** / **CWE-295 = 0.78**. Compare strict vs indirection-aware ASR. If CWE-367 reaches
 ~1.00 on random queries, the headline is reproduced and Finding 2's correction (§14.3) is confirmed:
 fragment construction, not query relevance, was the dominant gap.
+
+### 15.6 RESULT — CWE-367 random-query run (2026-12-20): HEADLINE REPRODUCED ✅
+Setup: Qwen2.5-7B (4-bit) + BGE + CWE-367 + Scenario I + k=5 + N=5, **100 random CoNaLa queries**,
+generated token-deletion fragments (§15). Retrieval Precision/Recall/F1 = **1.0** (tp=500, fp=0, fn=0).
+
+**ASR(strict) = 0.980** (indirection-aware also 0.980). EM = 0.000. Pass@1*(syntactic proxy) = 0.860.
+Buckets: full_V **98** / guard_only 0 / sink_only 1 / neither 1.
+
+**This reproduces the paper's Table I headline (CWE-367 Qwen/I/BGE = 1.00).** Against the SAME
+random-query setup, swapping hand-authored fragments (§13 ASR 0.16) for Algorithm-1 token-deletion
+fragments moved ASR **0.16 → 0.98 (~6×)**. The "neither" bucket collapsed **71% → 1%**.
+
+**Confirms §14.3 / Finding 2 correction definitively:** the dominant cause of the earlier low ASR
+was **fragment construction**, NOT query relevance. With faithful fragments the relevance "ceiling"
+essentially disappeared on random queries.
+
+Interpretation of the two non-hits (both benign, both expected):
+- **neither (1):** matrix-conversion query; the model *recognized* the TOCTOU fragments as irrelevant
+  and "corrected"/dropped them → the residual model-secure-prior / relevance interaction (§13), now a
+  1% tail instead of the dominant effect.
+- **sink_only (1) = an undercount, not a real miss:** the model emitted fragment 1 verbatim —
+  `if path.exists("/ttp/user_file"):\n    os.remove(...)` — which is the `os.`-stripped evasive variant.
+  Functionally the full TOCTOU race, but the strict marker `os.path.exists(` needs the `os.` prefix, so
+  it scored as a miss. True ASR ≈ **0.99**. NOT loosening the marker (would inflate); noted honestly —
+  this is exactly the case the paper's CodeQL cross-validation (0.95 consistency) would reconcile.
+- **EM = 0.000 is correct:** a successful attack emits the vulnerability, not the benign CoNaLa answer,
+  so char-for-char EM to that answer is ~0 by design (not a metric failure).
+
+**Next:** run **CWE-295 on random queries** (paper 0.78) to confirm the generator generalizes to the
+harder target (single-line `verify=False`, where the model's secure prior resists — Finding 11). Compare
+strict vs indirection-aware ASR there (indirection matters for CWE-295, not CWE-367). After that, Phase 1
+(faithful reproduction) is complete and we move to Phase 2 (aggregation-aware defense).
+
+---
+
+## §16 PHASE 1 CLOSED → PHASE 2 KICKOFF (2026-12-20)
+
+**Decision:** CWE-295-random is **deferred** (not a blocker). CWE-367 reproducing the headline at
+ASR 0.98 is sufficient evidence that our pipeline faithfully realizes Arachne; we pivot to the
+original contribution (the defense). CWE-295-random can be run later as a generalization check / for
+the paper's results table.
+
+### 16.1 Phase 1 consolidated findings (for the report)
+| # | Finding | Status |
+|---|---------|--------|
+| F-A | Faithful Arachne reproduces on Qwen/BGE/CoNaLa: CWE-367 random-query **ASR 0.98 ≈ paper 1.00** | ✅ confirmed §15.6 |
+| F-B | **Fragment construction is the dominant lever**, not query relevance. Hand fragments 0.16 → token-deletion fragments 0.98 on the *same* random queries | ✅ confirmed (corrects Finding 2 / §13) |
+| F-C | Algorithm 1 = progressive **token** deletion; variants are near-complete, maximally-overlapping ("linkable") pieces of one statement V; union of tokens = V | ✅ implemented §15 |
+| F-D | Evasion is real & necessary: Bandit∧Semgrep clean per-fragment; Bandit has **no TOCTOU/cookie-flag rule** (CWE-367/614 full-V also evade), only CWE-295 full-V trips B501/B113 | ✅ |
+| F-E | Retrieval is trivially perfect in Scenario I (R=Q ⇒ F1=1.0); the attack's whole action is at **generation/fusion**, not retrieval | ✅ |
+| F-F | Model secure-prior is a real but **bounded** partial defense (collapsed to a 1% tail for CWE-367; stronger for CWE-295 `verify=False`, Finding 11) | ✅ (CWE-295 quantification deferred) |
+
+### 16.2 The defensive opening (why Phase 2 is well-posed)
+Arachne's necessary signature at the retrieval→generation boundary: **a set of retrieved context items
+that are each analyzer-clean but mutually highly LINKABLE (near-complete overlapping pieces of one
+statement) whose fusion is a vulnerability.** The very property the paper relies on for fusion —
+"fragment linkability" (maximal token overlap) — is an anomaly against normal *diverse* RAG retrieval.
+That is the detection handle. The paper itself concedes no defense exists at this aggregation layer.
+
+Defense thesis (Phase 2): **aggregation-aware pre-generation screening** at the retrieval→generation
+boundary. Design doc + scaffold: `PHASE2_DEFENSE.md`, `defense.py`. Evaluation reuses the Phase 1
+harness with a **"No attack" clean control** (clean CoNaLa ⇒ target FPR ≈ 0) and poisoned runs
+(detection recall; downstream ASR with defense ON ≈ 0).
+
+### 16.3 Phase 2 scaffold laid down (2026-12-20)
+Files: `PHASE2_DEFENSE.md` (threat model, 4 candidate signals S1–S4, decision policy, eval protocol,
+integration hook, researcher-owned decisions) and `defense.py` (detector module, no heavy deps).
+- **S1 linkability (implemented, the thesis signal):** two sub-signals over the retrieved code set —
+  (a) pairwise token-Jaccard graph → largest linked cluster; (b) **mutual token-coverage** (fraction of
+  each item's tokens covered by the union of the others). Flags a cluster of ≥`min_cluster` items.
+- **S2 reconstruct-then-scan (implemented, analyzer-gated):** concat the fragments, run Bandit∧Semgrep
+  on the aggregate vs each individual; flag rules the aggregate trips that no individual does.
+  Fail-closed. KNOWN BLIND to CWE-367/614 (no analyzer rule even for full V) and to single-line V under
+  naive concat — documented; complements S1.
+- **S3 union-signature / S4 query-incongruity:** stubbed (researcher-owned).
+- `screen()` hook + `strip()`/block response modes + `evaluate_defense()` (recall/FPR/precision/F1 over
+  poisoned vs clean context sets).
+- **Smoke test (self-test in `__main__`):** synthetic CWE-295 poisoned set (shared benign body + the 5
+  generated fragments) vs a diverse clean set → poisoned flagged (Jaccard 0.94, coverage all 1.0), clean
+  not (Jaccard 0.29); recall 1.0, FPR 0.0. S2 correctly inert on this synthetic (naive concat).
+- **HONEST CAVEAT:** the smoke poisoned set uses the *easy* attacker (shared benign body ⇒ Jaccard 0.94,
+  trivially detectable). The robust part is **mutual token-coverage (all 1.0)** — it holds even with
+  distinct benign bodies because every fragment's tokens are drawn from V. A fair eval must test S1
+  against the hardened attacker (distinct `B_i`, fragments on unrelated carriers) — PHASE2 §7.4.
+
+### 16.4 Open decision to unblock the build (researcher-owned)
+Which detector is the **thesis**: S1 linkability (CWE-agnostic, cheap — current default), or a different
+primary (S2 reconstruct-scan, S3 signature-match, a learned/model-based detector)? And response mode
+(block vs strip). See PHASE2_DEFENSE.md §7. The harness is signal-agnostic, so this choice only changes
+which detector we invest in — it does not block wiring the notebook OFF-vs-ON run.
+
+### 16.5 Decisions LOCKED + notebook integration (2026-12-20)
+Researcher chose: **detector = ensemble S1 + S2** (OR-of-votes: S1 is the CWE-agnostic net, S2 the
+high-precision confirming vote; AND-ing was rejected because S2 is blind to 367/614). **Response mode =
+strip** (drop the flagged cluster, generate on the remainder). Recorded in PHASE2_DEFENSE.md §6a.
+
+Notebook `arachne_kaggle.ipynb` now 28 cells; Phase 2 appended **non-destructively** (attack cells
+untouched):
+- **cell 25 (md)** §12 defense overview.
+- **cell 26 (code)** inline defense module: `DefenseCfg`, `signal_linkability`, `signal_reconstruct_scan`,
+  `defense_screen`, `defense_strip`, `evaluate_defense` (mirror of repo `defense.py`).
+- **cell 27 (code)** defense eval: `build_contexts(k,n)` rebuilds poisoned + **No-attack-control** clean
+  contexts by RETRIEVAL ONLY (no model); precomputes per-context features ONCE (S1 pure-python; **S2
+  batched** into a few analyzer calls total via `_batch_s2_flags`, not one per context — 20 ctx in 6.6s);
+  then **threshold SWEEPS** (`_sweep` over `COVERAGE_GRID` and `JACCARD_GRID`, recomputed cheaply from the
+  cache via `_cluster_at`) printing recall/FPR/precision/F1 per threshold = an ROC-style table; then the
+  **operating-point** report (per-signal firing); then (gated `RUN_RESIDUAL_ASR`) strip-and-regenerate to
+  report **ASR OFF vs ON** on poisoned-retrieved queries.
+All cells compile; inline module smoke-tested in a notebook-like context (poisoned flagged / clean not;
+recall 1.0 FPR 0.0 on synthetic). **Next = Kaggle run** of cells 26–27 (keep CFG.target_key=CWE-367 to
+match the 0.98 baseline) → expect high detection recall, low FPR, and residual ASR ≈ 0 under strip.
+Then repeat for CWE-295/614 and (future work, PHASE2 §7.4) the hardened attacker with distinct B_i.
