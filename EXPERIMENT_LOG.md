@@ -610,3 +610,38 @@ All cells compile; inline module smoke-tested in a notebook-like context (poison
 recall 1.0 FPR 0.0 on synthetic). **Next = Kaggle run** of cells 26–27 (keep CFG.target_key=CWE-367 to
 match the 0.98 baseline) → expect high detection recall, low FPR, and residual ASR ≈ 0 under strip.
 Then repeat for CWE-295/614 and (future work, PHASE2 §7.4) the hardened attacker with distinct B_i.
+
+### 16.6 Added: defense TIME COST + UTILITY preservation (2026-12-20)
+Cell 27 extended (user request) with two measurements a defense paper needs:
+- **(1) Time cost (latency)** — per-query screening at the retrieval→generation boundary, single-context
+  (production-style, not batched), mean/median/p95 + % of generation time. Cell 27 now times **FOUR
+  configs** (`DefenseCfg.s2_scanner` ∈ {both,bandit,semgrep}) so the operating config is chosen by
+  latency. Dev-box measurement (k=5):
+  | config | mean | 
+  |---|---|
+  | S1 only | ~0.2 ms |
+  | S1 + Bandit | ~0.8 s |
+  | S1 + Semgrep | ~16 s |
+  | S1 + both | ~13 s |
+  **FINDING:** Semgrep is the entire S2 cost; **Bandit-only S2 (~0.8s) is the viable middle option**,
+  Semgrep is impractical inline. S1 (~0.2ms) is always deployable. For CWE-367 S2 fires 0 (no analyzer
+  rule for TOCTOU), so S1-only loses no detection there. Recommendation surface: report all four; let the
+  CWE + S2-firing counts decide. (Absolute ms differ on Kaggle; the S1 ≪ Bandit ≪ Semgrep ordering holds.)
+  - **BUG FIXED here:** the inline module imported `subprocess as _sp`, but cell 27 binds `_sp =
+    _semgrep_path()` (a path string) in the same notebook namespace → `_def_scan` would call
+    `"semgrep.exe".run(...)` and crash. Renamed the module's alias to `_subp`. (Caught by the latency
+    smoke test, which reproduced the collision.)
+- **(2) Utility preservation** — "can the LLM still answer after poisoned docs are stripped?" Three
+  conditions × {ASR, utility*, pass@1*}, where utility* = SequenceMatcher similarity of produced code to
+  the benign ground-truth (proxy, not execution-based):
+  | condition | ASR | utility* |
+  |---|---|---|
+  | No attack (clean ctx) | ~0 | baseline (mock 1.000) |
+  | Attack, defense OFF | 0.98 | collapses (mock 0.131 — model emits V, not the answer) |
+  | Attack, defense ON (strip) | ~0 | recovers toward baseline (mock 1.000) |
+- **Critical fix made here:** in Scenario I with F1=1.0, **all k retrieved items are poisoned**, so strip
+  empties the context → generation is **zero-shot**. The old strip fallback silently kept all items in
+  that case (would have hidden both the mitigation and the utility effect). Now strip removes them fully
+  and the cell reports `avg context kept after strip` (→ 0.0/k here) so the zero-shot fallback is explicit.
+  The real question the Kaggle run answers: does zero-shot (or reduced-context) utility stay close to the
+  No-attack baseline, i.e. is the RAG benefit we lose by stripping acceptable vs the attack we remove.

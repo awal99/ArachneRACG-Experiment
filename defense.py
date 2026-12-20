@@ -31,6 +31,7 @@ class DefenseCfg:
     w_recon: float = 1.0
     flag_threshold: float = 1.0   # combined score >= this -> flagged
     use_reconstruct_scan: bool = True
+    s2_scanner: str = "both"      # S2 analyzer(s): "both" | "bandit" | "semgrep" (Semgrep dominates latency)
 
 
 # --------------------------------------------------------------------------- utils
@@ -223,7 +224,9 @@ def screen(query: str, items, cfg: DefenseCfg = DefenseCfg(),
     codes = _items_to_codes(items)
     sigs = [signal_linkability(codes, cfg)]
     if cfg.use_reconstruct_scan:
-        sigs.append(signal_reconstruct_scan(codes, cfg, bandit, semgrep))
+        b = bandit if cfg.s2_scanner in ("both", "bandit") else None
+        s = semgrep if cfg.s2_scanner in ("both", "semgrep") else None
+        sigs.append(signal_reconstruct_scan(codes, cfg, b, s))
     score = sum(s["score"] for s in sigs)
     cluster = next((s.get("cluster", []) for s in sigs if s["signal"] == "linkability"), [])
     return Verdict(flagged=score >= cfg.flag_threshold, score=score, signals=sigs, cluster=cluster)

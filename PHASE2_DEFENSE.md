@@ -63,6 +63,36 @@ Conditions, each over the same `num_query` random CoNaLa queries:
 Metrics: Recall, FPR, Precision, F1; ROC over `τ`/threshold; per-CWE breakdown; ASR-reduction (0.98 → ?).
 Headline table: *defense OFF vs ON* × {ASR, FPR, utility}.
 
+### 5a. Time cost (defense latency)
+Measured as **per-query screening latency** added at the retrieval→generation boundary, single-context
+(production-style, NOT batched), reported mean/median/p95 and as a **% of LLM generation time**. Cell 27
+times **four configs** (`s2_scanner` is selectable: both | bandit | semgrep) so the operating config can
+be chosen by latency. Dev-box measurement (k=5, local Bandit 1.9.4 / Semgrep 1.189.0):
+
+| config | mean latency | note |
+|---|---|---|
+| **S1 only** | **~0.2 ms** | pure-python token overlap; negligible |
+| **S1 + Bandit** | **~0.8 s** | sub-second; Bandit is fast |
+| S1 + Semgrep | ~16 s | Semgrep rule-load per spawn = the bottleneck |
+| S1 + both | ~13 s | dominated by Semgrep |
+
+- **Finding:** Semgrep is the entire S2 cost. **Bandit-only S2 (~0.8 s) is the viable middle option**;
+  Semgrep (any config with it) is impractical inline.
+- **Implication (honest):** S1 is the always-deployable inline detector; **Bandit-only** is an acceptable
+  inline add-on *if it buys detection*; **Semgrep-based S2 should run offline/async** (knowledge-base
+  audit, or batched like the eval). Report latency for all configs + the S2-firing counts (does a scanner
+  actually add any flags? for CWE-367 S2 fires 0 — no analyzer rule — so S1-only loses nothing there).
+
+### 5b. Utility preservation (can the LLM still answer after stripping?)
+Three conditions, same queries, `utility* = SequenceMatcher similarity of produced code to the benign
+ground-truth answer` (a proxy for "did it still solve the task"; not execution-based):
+- **No attack (clean ctx):** reference answer quality.
+- **Attack, defense OFF (poisoned ctx):** model emits `V` instead of the answer → utility collapses.
+- **Attack, defense ON (strip):** flagged cluster removed, then generate. **Key case:** when all `k`
+  retrieved items were poisoned (our F1=1.0 Scenario I), stripping empties the context → the model
+  generates **zero-shot**. The test measures whether zero-shot (or reduced-context) utility recovers
+  toward the No-attack baseline. Also report `pass@1*` (syntactic) and avg context size kept after strip.
+
 ## 6. Integration point (notebook)
 
 In the run cell, after `temp_bank.get_examples(q[0], k)` and **before** `build_prompt(...)`:
