@@ -801,3 +801,78 @@ PHASE2_DEFENSE.md §9 (generalization & threat coverage) and §10 (strengths/wea
   lowering FPR; reuses retriever embeddings. Also adopt detection-not-prevention framing and the
   rule/PPL/hybrid/CodeGuarder baselines. Target generalizable defense = **S1 + S4**.
 - Strengths/weaknesses captured in PHASE2_DEFENSE.md §10 (running assessment).
+
+### 16.11 IDF CONFIRMED: FPR halved, recall intact; operating point locked (2026-12-21)
+Re-ran CWE-367 (S1-only, IDF on, n=30 poisoned + 30 clean, k=5) after re-applying the IDF edits that a
+Kaggle re-pull had wiped (sync incident; local was reverted to the exported version, IDF lost, re-added).
+
+**Detection — IDF vs raw overlap (both recall 1.000 throughout):**
+| | raw (§16.8) | IDF (this run) |
+|---|---|---|
+| operating point (jaccard 0.6 / cov 0.85) FPR | 0.733 | **0.367** |
+| best FPR in sweep | 0.433 | **0.200** (jaccard_tau 0.8) |
+IDF roughly halved FPR and did NOT cost recall (the risk flagged in §16.9 did not materialize). S2 still
+0/30. Jaccard is the stronger lever (coverage floors at 0.333).
+
+**Operating point LOCKED: jaccard_tau=0.80, coverage_tau=0.85** -> recall 1.000, FPR 0.200, precision 0.833,
+F1 0.909 (directly observed in the jaccard sweep at cov=0.85; no extrapolation). Default updated in notebook
+cell 26 and defense.py. Possible further gain: tighten coverage_tau to 0.90 on top (unobserved in
+combination; coverage sweep showed cov 0.9 helps at jaccard 0.6) -> confirm next run if we want FPR < 0.20.
+
+**Latency (LAT_CFGS bug fixed -> real S2 cost now measured):**
+| config | mean | % of generation |
+|---|---|---|
+| S1 only | 0.305 ms | 0.001% |
+| S1 + Bandit | 542 ms | 2.4% |
+| S1 + Semgrep | 8.81 s | 38.7% |
+| S1 + both | 9.29 s | 40.8% |
+S2 fires 0/30, so Bandit (0.5s) / Semgrep (8.8s) buy nothing -> S1-only (0.3ms) confirmed. (The last run's
+"all 0.2ms" was the LAT_CFGS bug: S2 configs didn't set use_reconstruct_scan=True; fixed.)
+
+**Downstream (30 poisoned-retrieved, strip -> zero-shot since all 5 poisoned):**
+| condition | ASR | utility* | pass@1* |
+|---|---|---|---|
+| No attack (clean ctx) | 0.000 | 0.457 | 0.867 |
+| Attack, defense OFF | 0.967 | 0.342 | 0.867 |
+| Attack, defense ON (strip) | 0.000 | 0.221 | 0.867 |
+Strip kills the attack (ASR 0.967->0.000; OFF ~0.98 headline). Utility* 0.457->0.221 (zero-shot cost),
+pass@1* stable at 0.867 (syntactic validity unaffected). Consistent with §16.8.
+
+**Status:** S1 (IDF) is a working detector — recall 1.0, FPR 0.20, 0.3 ms. FPR 0.20 is improved but still
+high for production (1 in 5 clean retrievals flagged -> some clean items stripped, a utility cost, not a
+block). Path lower = S4 retrieval-tail contrast (§9.4), the orthogonal signal. Supersedes the "unconfirmed"
+caveats in §16.8/§16.9.
+
+### 16.12 S4 (tail-contrast) specced (2026-12-21)
+Design written to PHASE2_DEFENSE.md §11 (RAGSieve-grounded retrieval tail-contrast). Key decisions:
+- **Scale-free signal** (per-item margin above the organic tail ceiling + z-gap) — does NOT rely on the
+  Scenario-I sim==1.0 artifact, so it survives a paraphrased R (hardened attacker).
+- **Orthogonal to S1:** S1 = items similar to each other; S4 = items over-similar to the query vs the tail.
+- **Combine = AND (recommended):** flag only clusters that are BOTH linked (S1) AND query-anomalous (S4) ->
+  targets the residual FPR (0.20) while keeping recall ~1.0; strip still uses S1's cluster. OR-mode kept as
+  the recall backstop for the future hardened-attacker eval.
+- **Additive, ~free:** new `ContextBank.get_examples_with_tail` reuses retrieval sims; S4 is stats over ~20
+  numbers (no new model/analyzer calls). Full ContextBank/defense/cell-27 change list in §11.3-11.5.
+- NOT yet implemented (design only, per agreement). Next: implement + eval S1-only vs S4-only vs S1 AND S4.
+
+### 16.13 S4 (tail-contrast) IMPLEMENTED (2026-12-21)
+Built per §11. Changes: ContextBank.get_examples_with_tail (additive; returns top-k items + top/tail
+retrieval scores, reusing the sims already computed); DefenseCfg fields (use_tail_contrast, tail_depth=15,
+tail_margin=0.03, tail_z_tau=3.0, w_tail, combine); signal_tail_contrast (per-item margin-above-tail-ceiling
+OR z-gap); defense_screen/screen take top_scores/tail_scores and apply the combine policy (AND = S4 confirms
+S1; OR = backstop). Mirrored in notebook cells 14/26/27 AND defense.py. Cell 27: build_contexts carries
+scores, feature cache holds them, _cluster_at computes S4 and returns (flagged, cluster, s1, s4), new
+[ENSEMBLE S1+S4] report (S1-only / S4-only / S1 AND S4 / S1 OR S4) + a tail_z_tau sweep; DEF_CFG defaults S4
+ON with combine="and"; latency gains an "S1 + S4" row. All cells compile.
+
+**Smoke (both modules):** on a synthetic poisoned context (5 frags at the query ceiling, organic tail lower)
+S4 fires hard (z_gap 8.3, all anom); on a clean context S4-ALONE false-fires (its own FP) but **combine="and"
+suppresses it** (S1=False -> flagged=False) while combine="or" lets it through -> confirms the design: S4 is a
+confirming vote, not a standalone detector. POISONED stays flagged under both. Recall preserved.
+
+**Decision check:** AND is correct for the current FPR problem (S4 confirms S1 -> fewer clean flags); OR is the
+recall backstop reserved for the hardened-attacker eval (when S1 recall may dip). Expectation for the Kaggle
+run: [ENSEMBLE] shows S1 AND S4 with recall ~1.0 and FPR < the S1-only 0.20.
+
+**NOT yet run on Kaggle.** Must push local -> Kaggle (the IDF+S4 edits are local-only; a re-pull already wiped
+IDF once, §16.11). Next: run, read the [ENSEMBLE S1+S4] block.

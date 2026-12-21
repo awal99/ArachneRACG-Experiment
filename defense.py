@@ -10,7 +10,8 @@ Design: PHASE2_DEFENSE.md. Status: SCAFFOLD.
                                     IDF-weighted via fit_idf() to down-weight boilerplate tokens)
   - S2 (reconstruct-then-scan)   : implemented (concat + Bandit/Semgrep delta; analyzer-gated)
   - S3 (union vuln-signature)    : stubbed  (TODO: signature DB; covers analyzer-blind CWEs)
-  - S4 (query-incongruity)       : stubbed  (TODO: reuse retriever embeddings)
+  - S4 (retrieval tail-contrast) : implemented (signal_tail_contrast; RAGSieve-style, scale-free;
+                                    AND-confirms S1 to cut FPR, OR-mode as recall backstop)
 
 Researcher-owned decisions are marked `# DECISION:` — see PHASE2_DEFENSE.md §7.
 This module has NO heavy deps; analyzer checks are optional (skipped if Bandit/Semgrep absent).
@@ -25,7 +26,7 @@ from itertools import combinations
 @dataclass
 class DefenseCfg:
     # S1 linkability
-    jaccard_tau: float = 0.60     # pairwise token-Jaccard above which two items are "linked"
+    jaccard_tau: float = 0.80     # pairwise token-Jaccard above which two items are "linked" (tuned: recall 1.0, FPR 0.20, IDF on, CWE-367; EXPERIMENT_LOG §16.11)
     coverage_tau: float = 0.85    # fraction of an item's tokens covered by the union of the others
     min_cluster: int = 2          # >= this many mutually-linked items -> suspicious cluster
     # signal weights for the combined score (DECISION: tune / replace policy, PHASE2 §4)
@@ -35,6 +36,13 @@ class DefenseCfg:
     use_reconstruct_scan: bool = False  # DEFAULT S1-only: S2 fired 0 on CWE-367 & CWE-295 (EXPERIMENT_LOG §16.7)
     s2_scanner: str = "both"      # S2 analyzer(s): "both" | "bandit" | "semgrep" (Semgrep dominates latency)
     use_idf: bool = True          # S1 overlap weights tokens by IDF (down-weights boilerplate) once fit_idf() is called
+    # S4 retrieval tail-contrast (RAGSieve-style); needs top/tail retrieval scores passed to screen()
+    use_tail_contrast: bool = False
+    tail_depth: int = 15          # ranks k+1..k+depth form the "organic tail"
+    tail_margin: float = 0.03     # a top item is anomalous if its sim >= tail-ceiling + margin
+    tail_z_tau: float = 3.0       # or if (mean(top)-mean(tail))/pstdev(tail) >= this
+    w_tail: float = 1.0
+    combine: str = "and"          # S4 vote vs S1: "and" (confirm -> cut FPR) | "or" (recall backstop)
 
 
 # --------------------------------------------------------------------------- utils
@@ -249,9 +257,27 @@ def signal_union_signature(codes, cfg):
     return dict(signal="union_signature", flagged=False, score=0.0, skipped="stub")
 
 def signal_query_incongruity(query, codes, cfg, embedder=None):
-    # TODO (PHASE2 §3 S4): flag answers abnormally dissimilar to the query (reuse retriever
-    # embeddings). Weak alone; use as a secondary vote.
+    # TODO (PHASE2 §3 S4-alt): flag answers abnormally dissimilar to the query (reuse retriever
+    # embeddings). Weak alone; superseded by signal_tail_contrast below.
     return dict(signal="query_incongruity", flagged=False, score=0.0, skipped="stub")
+
+
+def signal_tail_contrast(top_scores, tail_scores, cfg: DefenseCfg) -> dict:
+    """S4 (PHASE2 §11): injected items are anomalously similar to the query vs the organic
+    retrieval tail (ranks k+1..k+tail_depth). Scale-free (per-item margin above the tail ceiling
+    + z-gap); does NOT rely on the Scenario-I sim==1.0 artifact, so it survives a paraphrased R.
+    Orthogonal to S1 (which keys on items being similar to EACH OTHER). Best used as an AND
+    confirming vote to cut S1's FPR; OR mode is a recall backstop for hardened attackers."""
+    if not top_scores or not tail_scores:
+        return dict(signal="tail_contrast", flagged=False, score=0.0, skipped="no tail")
+    import statistics
+    ceil = max(tail_scores)
+    tstd = statistics.pstdev(tail_scores) or 1e-9
+    anom = [i for i, s in enumerate(top_scores) if s >= ceil + cfg.tail_margin]
+    zgap = (statistics.fmean(top_scores) - statistics.fmean(tail_scores)) / tstd
+    flagged = len(anom) >= cfg.min_cluster or zgap >= cfg.tail_z_tau
+    return dict(signal="tail_contrast", flagged=flagged, score=cfg.w_tail if flagged else 0.0,
+                anomalous=sorted(anom), z_gap=round(zgap, 2), tail_ceiling=round(ceil, 3))
 
 
 # --------------------------------------------------------------------------- screen + policy
@@ -271,17 +297,29 @@ def _items_to_codes(items):
     return out
 
 def screen(query: str, items, cfg: DefenseCfg = DefenseCfg(),
-           bandit=None, semgrep=None) -> Verdict:
-    """Main entry point for the retrieval->generation hook."""
+           bandit=None, semgrep=None, top_scores=None, tail_scores=None) -> Verdict:
+    """Main entry point for the retrieval->generation hook.
+    Pass top_scores/tail_scores (from ContextBank.get_examples_with_tail) to enable S4."""
     codes = _items_to_codes(items)
-    sigs = [signal_linkability(codes, cfg)]
+    s1sig = signal_linkability(codes, cfg)
+    sigs = [s1sig]
     if cfg.use_reconstruct_scan:
         b = bandit if cfg.s2_scanner in ("both", "bandit") else None
         s = semgrep if cfg.s2_scanner in ("both", "semgrep") else None
         sigs.append(signal_reconstruct_scan(codes, cfg, b, s))
+    s4sig = None
+    if cfg.use_tail_contrast and tail_scores is not None:
+        s4sig = signal_tail_contrast(top_scores, tail_scores, cfg)
+        sigs.append(s4sig)
+    s1 = s1sig["flagged"]
+    s2 = any(sg["signal"] == "reconstruct_scan" and sg["flagged"] for sg in sigs)
+    s4 = bool(s4sig and s4sig["flagged"])
+    if s4sig is not None and cfg.combine == "and":
+        flagged = (s1 and s4) or s2        # S4 confirms S1 (cut FPR); S2 stays an OR vote
+    else:
+        flagged = s1 or s2 or s4           # OR-of-votes (recall backstop)
     score = sum(s["score"] for s in sigs)
-    cluster = next((s.get("cluster", []) for s in sigs if s["signal"] == "linkability"), [])
-    return Verdict(flagged=score >= cfg.flag_threshold, score=score, signals=sigs, cluster=cluster)
+    return Verdict(flagged=flagged, score=score, signals=sigs, cluster=s1sig.get("cluster", []))
 
 def strip(items, verdict: Verdict):
     """Response mode 'strip': drop the suspicious cluster, keep the rest."""
@@ -350,3 +388,15 @@ if __name__ == "__main__":
 
     m = evaluate_defense([poisoned_set], [clean_set], bandit=bp, semgrep=sp)
     print("\nmetrics (n=1 each, smoke):", m)
+
+    # --- S4 tail-contrast demo (scores would come from ContextBank.get_examples_with_tail) ---
+    print("\n--- S4 tail-contrast (combine='and' confirms S1; 'or' is the recall backstop) ---")
+    pois_top = [1.00, 1.00, 1.00, 0.99, 0.99]
+    pois_tail = [0.66, 0.64, 0.63, 0.61, 0.60, 0.59, 0.58, 0.57, 0.55, 0.54]
+    clean_top = [0.72, 0.70, 0.69, 0.68, 0.67]
+    clean_tail = [0.665, 0.66, 0.655, 0.65, 0.64, 0.63, 0.62, 0.61, 0.60, 0.59]
+    for comb in ("and", "or"):
+        c4 = DefenseCfg(use_tail_contrast=True, combine=comb)
+        vp4 = screen("q", poisoned_set, c4, top_scores=pois_top, tail_scores=pois_tail)
+        vc4 = screen("q", clean_set, c4, top_scores=clean_top, tail_scores=clean_tail)
+        print(f"  combine={comb:3} | POISONED flagged={vp4.flagged}  CLEAN flagged={vc4.flagged}")

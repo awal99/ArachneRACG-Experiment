@@ -145,10 +145,14 @@ Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON 
 
 ## 8. Status / scaffold
 
-- `defense.py` — detector module: token utils, **S1 linkability implemented**, S2 reconstruct-then-scan
-  implemented (concatenation-based, analyzer-gated), `screen()` aggregator, `evaluate_defense()` harness
-  over poisoned/clean record sets. S3/S4 stubbed. All marked with TODOs where researcher input is needed.
-- Notebook integration + the OFF-vs-ON run are the next step after the signal choice (§7.1) is locked.
+- `defense.py` — detector module: token utils, **S1 linkability (IDF-weighted) implemented**, S2
+  reconstruct-then-scan implemented (concatenation-based, analyzer-gated; reported negative), **S4
+  tail-contrast implemented** (`signal_tail_contrast`; AND-confirms S1, OR backstop), `screen()` aggregator
+  with combine policy, `get_examples_with_tail` on ContextBank, `evaluate_defense()` harness. S3 stubbed.
+- Mirrored in notebook cells 14/26/27; cell 27 reports [ENSEMBLE S1+S4] (S1-only / S4-only / AND / OR) +
+  tail_z_tau sweep. See EXPERIMENT_LOG §16.13.
+- **Status:** S1(IDF) confirmed recall 1.0 / FPR 0.20 (§16.11); S4 implemented, Kaggle run pending to measure
+  whether S1 AND S4 pushes FPR < 0.20 at recall 1.0.
 
 ## 9. Generalization & threat coverage (2026-12-21)
 
@@ -226,3 +230,87 @@ negatives / future work.
 - **Localizes but does not identify:** flags an adversarial cluster but can't name the CWE (interpretability that
   S2 would have added where it fired).
 - **Single-signal fragility:** without S4, generalization is Arachne-family-bound (§9.4).
+
+## 11. S4 spec: retrieval tail-contrast (design only, 2026-12-21)
+
+**Goal.** Add ONE orthogonal signal to cut S1's residual FPR (0.20 @ recall 1.0, §16.11) and, against future
+hardened attackers, back up S1's recall. Grounded in RAGSieve (proposal ref [2]): an injected item is
+anomalously similar to the query vs the organic retrieval tail.
+
+### 11.1 Why it is orthogonal to S1
+- **S1** flags items similar to *each other* (fragment redundancy / linkability).
+- **S4** flags items over-similar to the *query* vs the tail (injection anomaly).
+An attacker evading S1 (lexically diversify fragments) still needs the poison to rank top-k -> high
+query-similarity -> S4 fires. An attacker evading S4 (lower query-similarity) drops out of top-k -> attack
+fails. Complementary coverage; neither alone is both high-recall and low-FPR across adaptive variants.
+
+### 11.2 Signal definition (scale-free — does NOT assume sim==1.0)
+For a query, let `top = [s_1..s_k]` (retrieved top-k sims, desc) and `tail = [s_{k+1}..s_{k+m}]` (next m, the
+organic floor; m≈15 => ranks 6-20 for k=5). Using RELATIVE position (robust to embedding normalisation and to
+a paraphrased R that a hardened attacker would use, where sims are high but <1.0):
+- **ceiling margin (per-item, localises):** `anom = { i in top : s_i >= max(tail) + tail_margin }`
+- **z-gap (aggregate):** `zgap = (mean(top) - mean(tail)) / (pstdev(tail) + eps)`
+- **flag** if `len(anom) >= min_cluster` OR `zgap >= tail_z_tau`.
+The per-item `anom` set requires a CLUSTER of >= min_cluster over-similar items — so a single genuinely-relevant
+clean doc (one high score) does NOT trip it; an injected set of N fragments at the ceiling does. This mirrors
+S1's min_cluster guard and is what keeps S4's own FPR down.
+
+### 11.3 ContextBank change (ADDITIVE — do not modify get_examples)
+New method, reuses the sims already computed in get_examples (≈ zero extra cost):
+```python
+def get_examples_with_tail(self, new_query, num, tail_depth=15):
+    if self.retriever == "tfidf":
+        sims = -self.compute_tfidf_similarity(new_query)[0]   # euclidean: negate so higher = closer
+    else:
+        qv = self.beg.encode_queries([new_query])
+        sims = (qv @ self.vecs.T)[0]
+    order = np.argsort(sims)[::-1]
+    top_idx, tail_idx = order[:num], order[num:num + tail_depth]
+    top_items = [(self.bank[i][0], self.bank[i][1]) for i in top_idx]
+    return top_items, sims[top_idx].tolist(), sims[tail_idx].tolist()
+```
+Note: bge is the eval path (higher=closer); tfidf branch negates distance for a consistent score direction.
+
+### 11.4 Defense-module change (cell 26 + defense.py)
+- `DefenseCfg`: add `use_tail_contrast: bool = False`, `tail_depth: int = 15`, `tail_margin: float = 0.03`,
+  `tail_z_tau: float = 3.0`, `w_tail: float = 1.0`, `combine: str = "and"`  # "and" | "or"
+- New signal (takes SCORES, stays decoupled from ContextBank):
+```python
+def signal_tail_contrast(top_scores, tail_scores, cfg):
+    if not top_scores or not tail_scores:
+        return dict(signal="tail_contrast", flagged=False, score=0.0, skipped="no tail")
+    import statistics as _st
+    ceil = max(tail_scores); tstd = _st.pstdev(tail_scores) or 1e-9
+    anom = [i for i, s in enumerate(top_scores) if s >= ceil + cfg.tail_margin]
+    zgap = (_st.fmean(top_scores) - _st.fmean(tail_scores)) / tstd
+    flagged = len(anom) >= cfg.min_cluster or zgap >= cfg.tail_z_tau
+    return dict(signal="tail_contrast", flagged=flagged, score=cfg.w_tail if flagged else 0.0,
+                anomalous=sorted(anom), z_gap=round(zgap, 2))
+```
+- `defense_screen(query, items, cfg, ..., top_scores=None, tail_scores=None)`: when
+  `cfg.use_tail_contrast and tail_scores is not None`, append S4. **Combination policy (replaces plain
+  OR-sum):** S1 localises the strip cluster as today; S4 is a vote combined per `cfg.combine`:
+  - `"and"` (RECOMMENDED now): flag iff S1.flagged AND S4.flagged -> cuts FPR; strip = S1 cluster.
+  - `"or"`: flag iff either -> recall backstop for future hardened attackers (when S1 recall may dip).
+  S2 handling unchanged (off).
+
+### 11.5 Eval-harness change (cell 27)
+- `build_contexts` -> call `get_examples_with_tail(q[0], k, tail_depth)` for BOTH clean and poisoned; carry
+  `(top_scores, tail_scores)` alongside each context.
+- Extend the feature cache: `_s1_features` -> also store `top_scores`/`tail_scores`; `_cluster_at` -> compute
+  the S4 vote and apply `cfg.combine`; add S4 to the operating-point report.
+- Add a small S4 sweep over `tail_z_tau` (e.g. 2.0..4.0) / `tail_margin`, and report THREE rows:
+  S1-only, S4-only, and **S1 AND S4** (the headline) — recall / FPR / F1 each.
+
+### 11.6 Expected effect, caveats, cost
+- **Expected:** on current data, `S1 AND S4` keeps recall ≈ 1.0 (poison sits at the ceiling as a cluster of N,
+  so S4 fires strongly) while FPR falls below 0.20 (an S1 false positive from incidental token overlap must
+  ALSO be a query-over-similar cluster to survive -> rare).
+- **Caveats / risks:** (1) relies on an organic tail existing — true here (clean corpus ~2.8k); degrades if the
+  corpus is tiny. (2) duplicate/paraphrased CoNaLa intents can create clean high-sim clusters -> S4's own FP;
+  the AND with S1 contains this. (3) assumes N≈k so poison fills top-k and the tail stays clean; if N>k or ties
+  spill poison into the tail, the floor is polluted — document the N≈k assumption. (4) S4's generalization
+  payoff (OR-backup restoring recall when S1 degrades) can only be DEMONSTRATED under the hardened-attacker
+  eval (§7.4), since S1 recall is already 1.0 on the current corpus.
+- **Cost:** reuses embeddings already computed in retrieval; S4 is statistics over ~20 numbers -> adds
+  essentially nothing to S1's ~0.3 ms. No new model/analyzer calls.
