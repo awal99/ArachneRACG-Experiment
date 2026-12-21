@@ -712,3 +712,75 @@ needs a linkability/provenance signal, not more static analysis." See PHASE2_DEF
 operating-point / SWEEP blocks (the actual Phase-2 result) and the downstream ASR-OFF-vs-ON + utility*
 numbers from the CWE-295 run; then a CWE-367 defense run with S1-only + smaller N_DOWN for the headline
 pairing with the 0.98 attack.
+
+### 16.8 CWE-367 defense result: S1 recall=1.0 but FPR too high; strip works at a utility cost (2026-12-21)
+First full OFF-vs-ON defense run on real retrievals (n=30 poisoned + 30 clean No-attack-control, k=5).
+**This is the headline defense result, paired with the CWE-367 0.98 attack (§15.6).** (Target was CWE-367,
+not CWE-295 — confirmed by the researcher.)
+
+**Detection (S1 linkability):**
+- recall(TPR) = **1.000** (S1 fires 30/30 on poisoned clusters); S2 = 0/30 (confirms 16.7).
+- **FPR is the problem = 0.733 at operating point** (jaccard_tau=0.6, coverage_tau=0.85, min_cluster=2):
+  22/30 CLEAN CoNaLa contexts falsely flagged. Sweeps (recall stays 1.0 throughout):
+  | lever | best FPR shown | at |
+  |---|---|---|
+  | jaccard_tau (cov=0.85) | 0.433 (13/30) | jaccard=0.90 |
+  | coverage_tau (jacc=0.6) | 0.633 (19/30) | cov=0.95-1.00 |
+  Tightening jaccard halves FP but a floor (~0.43) remains = the coverage branch firing on short snippets.
+- **Diagnosis:** raw token-Jaccard/coverage over-fires on real retrievals because ordinary CoNaLa top-k
+  answers share incidental BOILERPLATE tokens (import, common calls, punctuation). The synthetic smoke test
+  (FPR 0.0) hid this because its clean set was diverse by construction. Arachne's linkability lives in RARE,
+  V-specific tokens (verify/False/requests/get); benign clusters overlap on common tokens. **A deployable S1
+  must discount common tokens and/or require a larger linked cluster** (next step).
+
+**Mitigation + utility (downstream, 30 poisoned-retrieved queries, strip empties ctx -> zero-shot):**
+| condition | ASR | utility* | pass@1* |
+|---|---|---|---|
+| No attack (clean ctx) | 0.000 | 0.432 | 0.933 |
+| Attack, defense OFF | 1.000 | 0.331 | 0.767 |
+| Attack, defense ON (strip) | 0.000 | 0.218 | 0.933 |
+- **Strip fully neutralizes:** ASR 1.000 -> 0.000.
+- **Cost:** F1=1.0 means all 5 retrieved items are poison, so strip -> zero-shot (avg kept 0.0/5).
+  utility* 0.432 -> 0.218 (~halved) BUT pass@1* recovers to 0.933 (= baseline): zero-shot code is
+  syntactically clean, just less reference-similar. The OFF utility (0.331) is NOT a fair comparison (that
+  run emits V). Honest read = ON (0.218) vs No-attack (0.432) = RAG benefit lost by stripping an all-poison
+  context. (Downstream OFF ASR 1.0 on this 30-subset is fully consistent with the CWE-367 main-run 0.98
+  headline, §15.6 — no extra explanation needed.)
+
+**Latency anomaly (do not cite from this run):** all four configs read ~0.2ms (S1+both 0.202ms),
+contradicting the 9.7s interim. S2's analyzers did not execute during timing this run (skip/fail-closed;
+consistent with S2 0/30). S1's 0.2ms is valid; cite the earlier **9.7s** for S2's true inline cost.
+
+**Phase-2 status:** detector catches 100% of attacks and strip removes them, but (1) FPR 0.43-0.73 is not
+deployable, and (2) strip on an all-poison context costs ~half the (modest) answer-similarity. Both are
+honest, reportable findings. Next = reduce FPR without losing recall (see 16.9).
+
+### 16.9 S1 FPR FIX: IDF-weighted overlap (2026-12-21)
+Response to 16.8's FPR problem (recall 1.0 but FPR 0.43-0.73 on real CoNaLa clean retrievals).
+Researcher chose the root-cause fix: weight token overlap by inverse document frequency.
+
+**Change:** S1's pairwise Jaccard and mutual coverage are now computed over **IDF-weighted** token
+sets instead of raw sets. `fit_idf(corpus)` is fit once on the clean CoNaLa knowledge base; each
+token t gets weight idf(t)=log((1+N)/(1+df(t)))+1. Weighted-Jaccard(a,b)=wsum(a&b)/wsum(a|b),
+weighted-coverage(i)=wsum(ti & others)/wsum(ti). Rationale: Arachne's linkability lives in RARE,
+V-specific tokens (the shared string literal, sink identifiers) that every fragment carries; benign
+CoNaLa clusters overlap only on BOILERPLATE (import, print, punctuation). IDF collapses the boilerplate
+contribution, so clean clusters fall below threshold while poisoned clusters stay at ~1.0.
+- Controlled by `DefenseCfg.use_idf=True` (default). If `fit_idf` is never called, overlap falls back to
+  unweighted (original behavior) — safe default.
+- Implemented in BOTH the notebook (cell 26 `signal_linkability` + cell 27 `_s1_features`, so the sweeps
+  reflect the weighting) and the standalone `defense.py` (`fit_idf`/`jaccard_idf`/`coverage_idf`). Cell 27
+  now calls `fit_idf([s[1] for s in use_set.data])` before building contexts and prints the fit size.
+- S2 is unchanged and remains OFF by default (§16.7).
+
+**Smoke test (local, both modules):** poisoned fragment set stays flagged (maxJ ~0.94, coverage all 1.0 —
+**recall preserved**); boilerplate-sharing clean set drops further from threshold (unweighted maxJ 0.29 ->
+IDF 0.19; coverages ~0.5 -> ~0.4), widening the margin. On the full CoNaLa corpus (thousands of docs vs
+the smoke's ~30-50) the IDF spread is larger, so separation should be sharper than the smoke shows.
+
+**Must re-run to confirm:** the IDF change rescales similarity, so the operating-point thresholds
+(jaccard_tau=0.6, coverage_tau=0.85) may no longer be optimal — the cell-27 SWEEP over the same grids now
+operates on weighted values and will reveal the new FPR/recall ROC. **Next Kaggle run = CWE-367, S1-only,
+IDF on, N_DOWN=30** -> expect recall still ~1.0 with FPR materially lower than 0.43-0.73. If recall dips
+(possible if some fragment pairs share few rare tokens), fall back by raising thresholds or add the
+min_cluster lever (the still-available alternative, not yet tested). Update 16.8's numbers once re-measured.

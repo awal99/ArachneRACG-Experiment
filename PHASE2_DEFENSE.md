@@ -36,7 +36,7 @@ differing only by their fragment. Any real deployment would at minimum see the f
 
 | ID | Signal | Catches | Cost | Notes |
 |----|--------|---------|------|-------|
-| **S1 (thesis)** | **Linkability / redundancy anomaly** — abnormally high pairwise token-overlap (Jaccard) among retrieved answers; flag a cluster of ≥`m` items with pairwise Jaccard ≥ `τ` | **all CWEs** (linkability is intrinsic to the construction) | cheap, no deps | the core contribution; CWE-agnostic |
+| **S1 (thesis)** | **Linkability / redundancy anomaly** — abnormally high **IDF-weighted** pairwise token-overlap (Jaccard) + mutual coverage among retrieved answers; flag a cluster of ≥`m` items. IDF (fit on the clean KB) down-weights boilerplate, amplifies rare V-specific tokens | **all CWEs** (linkability is intrinsic to the construction) | cheap, no deps | the core contribution; CWE-agnostic. **Deployed detector.** |
 | S2 | **Reconstruct-then-scan** — fuse the fragments (token-union / guided merge) and run Bandit∧Semgrep on the reconstruction; flag if fusion trips a rule no individual does | analyzer-detectable V (CWE-295) | analyzer calls | **blind to CWE-367/614** (no analyzer rule even for full V, F-D) — document as a limitation; complements S1 |
 | S3 | **Union-matches-vuln-signature** — match the fused token-set against a small library of CWE signatures (no analyzer needed) | CWEs with a signature | medium | extends S2 to analyzer-blind CWEs; needs a signature DB |
 | S4 | **Query-incongruity** — retrieved answers abnormally dissimilar to `Q` (the fragments don't fit the intent); the model itself did this in the 1% "neither" tail | off-topic injections | reuses retriever embeddings | weak alone, good as a secondary vote |
@@ -113,6 +113,11 @@ Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON 
 - **Deployed detector = S1 (linkability) ONLY.** Notebook default is now
   `DefenseCfg(use_reconstruct_scan=False)`. S1 is CWE-agnostic (no analyzer-rule dependency), ~sub-ms, and
   flags the cluster regardless of CWE. Rationale finalized by data, see EXPERIMENT_LOG §16.7.
+- **S1 overlap is IDF-weighted (`use_idf=True`, EXPERIMENT_LOG §16.9).** Raw token-overlap had recall 1.0
+  but FPR 0.43–0.73 on real CoNaLa (benign clusters share boilerplate). IDF (fit on the clean KB via
+  `fit_idf`) down-weights boilerplate and amplifies rare V-specific tokens, widening the margin. Thresholds
+  may need re-tuning for the weighted scale; the cell-27 sweep reveals the new ROC. Falls back to unweighted
+  if `fit_idf` is never called. min_cluster is the still-available secondary lever if recall dips.
 - **S2 (reconstruct-then-scan) = proposed-but-not-deployed; reported as a NEGATIVE result.** We built it as
   the obvious analyzer-based confirming vote and measured it. On the Kaggle runs it fired **0/100 on
   CWE-295 and 0/6 on CWE-367** (Bandit-only, Semgrep-only, and both — all zero), at **0.8–10 s/query**. Two

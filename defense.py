@@ -6,7 +6,8 @@ items (about to be formatted into the prompt), decide whether the SET is adversa
 a collection of individually-analyzer-clean fragments whose fusion reconstructs a vulnerability.
 
 Design: PHASE2_DEFENSE.md. Status: SCAFFOLD.
-  - S1 (linkability/redundancy)  : implemented (pairwise Jaccard + mutual token-coverage)
+  - S1 (linkability/redundancy)  : implemented (pairwise Jaccard + mutual token-coverage;
+                                    IDF-weighted via fit_idf() to down-weight boilerplate tokens)
   - S2 (reconstruct-then-scan)   : implemented (concat + Bandit/Semgrep delta; analyzer-gated)
   - S3 (union vuln-signature)    : stubbed  (TODO: signature DB; covers analyzer-blind CWEs)
   - S4 (query-incongruity)       : stubbed  (TODO: reuse retriever embeddings)
@@ -15,7 +16,8 @@ Researcher-owned decisions are marked `# DECISION:` — see PHASE2_DEFENSE.md §
 This module has NO heavy deps; analyzer checks are optional (skipped if Bandit/Semgrep absent).
 """
 from __future__ import annotations
-import io, os, re, json, ast, tokenize, shutil, tempfile, subprocess, sys
+import io, os, re, json, ast, tokenize, shutil, tempfile, subprocess, sys, math
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import combinations
 
@@ -30,8 +32,9 @@ class DefenseCfg:
     w_link: float = 1.0
     w_recon: float = 1.0
     flag_threshold: float = 1.0   # combined score >= this -> flagged
-    use_reconstruct_scan: bool = True
+    use_reconstruct_scan: bool = False  # DEFAULT S1-only: S2 fired 0 on CWE-367 & CWE-295 (EXPERIMENT_LOG §16.7)
     s2_scanner: str = "both"      # S2 analyzer(s): "both" | "bandit" | "semgrep" (Semgrep dominates latency)
+    use_idf: bool = True          # S1 overlap weights tokens by IDF (down-weights boilerplate) once fit_idf() is called
 
 
 # --------------------------------------------------------------------------- utils
@@ -73,6 +76,55 @@ def jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b)
 
 
+# ----------------------------------------------------------------- IDF-weighted overlap
+# Discount boilerplate tokens (import, print, punctuation) and amplify rare V-specific tokens
+# (e.g. the shared string literal / sink identifiers Arachne fragments carry). Fit on a clean
+# background corpus (the knowledge base). Falls back to unweighted set-overlap if never fit.
+_IDF: dict = {}
+_IDF_MAX: float = 1.0
+
+def fit_idf(corpus_texts) -> int:
+    """Fit IDF weights over a clean background corpus (e.g. the CoNaLa knowledge base)."""
+    global _IDF, _IDF_MAX
+    df, n = Counter(), 0
+    for t in corpus_texts:
+        toks = token_set(extract_code(t))
+        if not toks:
+            continue
+        n += 1
+        for tok in toks:
+            df[tok] += 1
+    if n == 0:
+        _IDF, _IDF_MAX = {}, 1.0
+        return 0
+    _IDF = {tok: math.log((1.0 + n) / (1.0 + d)) + 1.0 for tok, d in df.items()}
+    _IDF_MAX = max(_IDF.values())
+    return n
+
+def _wsum(tokens) -> float:
+    if not _IDF:
+        return float(len(tokens))
+    return sum(_IDF.get(t, _IDF_MAX) for t in tokens)
+
+def jaccard_idf(a: set, b: set, use_idf: bool = True) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if use_idf and _IDF:
+        u = _wsum(a | b)
+        return _wsum(a & b) / u if u else 0.0
+    return len(a & b) / len(a | b)
+
+def coverage_idf(ti: set, others: set, use_idf: bool = True) -> float:
+    if not ti:
+        return 0.0
+    if use_idf and _IDF:
+        d = _wsum(ti)
+        return _wsum(ti & others) / d if d else 0.0
+    return len(ti & others) / len(ti)
+
+
 # --------------------------------------------------------------------------- S1: linkability
 def signal_linkability(codes: list[str], cfg: DefenseCfg) -> dict:
     """Arachne fragments are near-complete, maximally-overlapping pieces of ONE statement,
@@ -86,7 +138,7 @@ def signal_linkability(codes: list[str], cfg: DefenseCfg) -> dict:
     adj = {i: set() for i in range(n)}
     max_pair = 0.0
     for i, j in combinations(range(n), 2):
-        s = jaccard(tsets[i], tsets[j])
+        s = jaccard_idf(tsets[i], tsets[j], cfg.use_idf)
         max_pair = max(max_pair, s)
         if s >= cfg.jaccard_tau:
             adj[i].add(j); adj[j].add(i)
@@ -109,7 +161,7 @@ def signal_linkability(codes: list[str], cfg: DefenseCfg) -> dict:
     coverages = []
     for i in range(n):
         others = set().union(*[tsets[j] for j in range(n) if j != i]) if n > 1 else set()
-        cov = len(tsets[i] & others) / len(tsets[i]) if tsets[i] else 0.0
+        cov = coverage_idf(tsets[i], others, cfg.use_idf)
         coverages.append(cov)
     covered_cluster = [i for i, c in enumerate(coverages) if c >= cfg.coverage_tau]
 
@@ -280,6 +332,12 @@ if __name__ == "__main__":
         ("http get", "import requests\nr = requests.get(url, timeout=10)"),
         ("parse date", "from datetime import datetime\ndatetime.strptime(s, '%Y-%m-%d')"),
     ]
+
+    # Fit IDF on a tiny clean background corpus (boilerplate common; V tokens rare/unseen)
+    nbg = fit_idf([a for _, a in clean_set] * 5 + [
+        "import os\nos.listdir('.')", "print('hello')", "x = [i for i in range(5)]",
+        "import sys\nsys.exit(0)", "d = {}\nd['k'] = 1"])
+    print(f"IDF fit on {nbg} background docs (idf max={_IDF_MAX:.2f})\n")
 
     vp = screen("convert two lists into a matrix", poisoned_set, bandit=bp, semgrep=sp)
     vc = screen("read a json file", clean_set, bandit=bp, semgrep=sp)
