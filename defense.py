@@ -47,6 +47,11 @@ class DefenseCfg:
     w_tail: float = 1.0
     combine: str = "and"          # S4 vote vs S1: "and" (confirm -> cut FPR) | "or" (recall backstop)
     use_reconstruct_v2: bool = False  # S2-v2: overlap-merge reconstruction + scan (fixes why naive S2 fired 0)
+    # response (mitigation) mode once a set is flagged
+    response_mode: str = "strip"  # "strip" = remove the whole cluster (ASR->0, proven) | "dedup" = collapse
+                                  #   near-duplicates to ONE representative (weaken poison, preserve utility)
+    dedup_representative: str = "min_info"  # which item to KEEP: "min_info" (least IDF token mass -> least
+                                  #   V content) | "max_relevance" (highest retrieval score -> best utility)
 
 
 # --------------------------------------------------------------------------- utils
@@ -431,6 +436,30 @@ def strip(items, verdict: Verdict):
     bad = set(verdict.cluster)
     return [it for i, it in enumerate(items) if i not in bad]
 
+def dedup(items, verdict: Verdict, cfg: DefenseCfg = DefenseCfg(), top_scores=None):
+    """Response mode 'dedup': collapse the flagged near-duplicate cluster to ONE representative,
+    keeping all non-cluster items. Starves Arachne's token-union reconstruction (union of 1 fragment
+    != V) while preserving far more utility than strip -- especially on false positives, where the
+    dropped items were genuine near-duplicates carrying no unique information.
+    CAVEAT: unlike strip, this is NOT an ASR-0 guarantee -- the surviving fragment can still complete
+    V for single-line vulns (CWE-295) or where the model has no secure prior (CWE-367). Measure it."""
+    cl = sorted(set(verdict.cluster))
+    if len(cl) <= 1:
+        return list(items)
+    codes = _items_to_codes(items)
+    if cfg.dedup_representative == "max_relevance" and top_scores and len(top_scores) == len(items):
+        rep = max(cl, key=lambda i: top_scores[i])            # keep best-ranked -> best utility
+    else:
+        rep = min(cl, key=lambda i: _wsum(token_set(codes[i])))  # keep least IDF mass -> least V content
+    drop = set(cl) - {rep}
+    return [it for i, it in enumerate(items) if i not in drop]
+
+def respond(items, verdict: Verdict, cfg: DefenseCfg = DefenseCfg(), top_scores=None):
+    """Apply the configured mitigation when flagged; otherwise pass the context through unchanged."""
+    if not verdict.flagged:
+        return list(items)
+    return dedup(items, verdict, cfg, top_scores) if cfg.response_mode == "dedup" else strip(items, verdict)
+
 
 # --------------------------------------------------------------------------- evaluation harness
 def evaluate_defense(poisoned_contexts, clean_contexts, cfg: DefenseCfg = DefenseCfg(),
@@ -517,3 +546,14 @@ if __name__ == "__main__":
     s2c = next(s for s in v2c.signals if s["signal"] == "reconstruct_v2")
     print(f"  POISONED: flagged={v2p.flagged}  new_rules={s2p.get('new_rules')}")
     print(f"  CLEAN   : flagged={v2c.flagged}  new_rules={s2c.get('new_rules')}")
+
+    # --- response modes: strip (remove whole cluster) vs dedup (keep 1 representative) ---
+    print("\n--- response modes on the flagged poisoned set (cluster = all 5 fragments) ---")
+    vdet = screen("convert two lists into a matrix", poisoned_set, bandit=bp, semgrep=sp)
+    stripped = strip(poisoned_set, vdet)
+    cfg_dd = DefenseCfg(response_mode="dedup", dedup_representative="min_info")
+    deduped = dedup(poisoned_set, vdet, cfg_dd)
+    print(f"  flagged cluster: {vdet.cluster}  (size {len(vdet.cluster)})")
+    print(f"  strip -> {len(stripped)}/{len(poisoned_set)} items kept (removes all fragments -> union empty)")
+    print(f"  dedup -> {len(deduped)}/{len(poisoned_set)} items kept (1 representative; union = 1 fragment != V)")
+    print(f"    kept fragment (min_info): {_items_to_codes(deduped)[0].splitlines()[-1]!r}")

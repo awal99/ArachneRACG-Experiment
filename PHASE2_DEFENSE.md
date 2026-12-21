@@ -155,6 +155,10 @@ Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON 
   off by default, S1-only@0.80 deployed with decoupled strip@0.60. **S2-v2 (overlap-merge reconstruct +
   scan, §12)** implemented and validated (CWE-295 recon trips B501/B113; clean no-FP; CWE-367 honest
   blind spot) — labeled experiment, off the deployed path. See EXPERIMENT_LOG §16.15.
+- **Response modes (§13):** `strip` (default, remove cluster → ASR-0, proven) + new **`dedup`** (collapse
+  near-duplicate cluster to 1 representative → weaken poison, preserve utility; NOT ASR-0 — surviving
+  fragment may complete single-line V). Eval reports strip-vs-dedup ASR/utility side-by-side + false-positive
+  cost + dedup timing (pure-python, ~free). Pending Kaggle run (CWE-295 is the key test). See §16.16.
 
 ## 9. Generalization & threat coverage (2026-12-21)
 
@@ -365,3 +369,50 @@ Per context: individual-fragment scan (already S2's cost) + 1–3 reconstruction
 contexts into ~2 analyzer invocations. Reconstruction itself (dedup + greedy merge over a handful of short
 lines) is pure-python and negligible; analyzer calls dominate (Bandit ~0.5 s, Semgrep ~8 s per batch, per
 §16.6). Off the deployed hot path, so it does not affect S1's ~0.3 ms production latency.
+
+## 13. Response mode: near-duplicate collapse (`dedup`) vs full strip (2026-12-21)
+
+**Decision.** S1 stays the detector/reporter. We add a **lighter mitigation** alongside the proven strip:
+once S1 flags a near-duplicate cluster, **collapse it to ONE representative** instead of removing the whole
+cluster. Reuses the S2-v2 overlap/IDF heuristic. Goal unchanged: **detect + remove-or-report** poisoned RACG.
+
+### 13.1 Mechanism — why collapsing weakens the poison
+Arachne needs the fragments' **token-union ⊇ V**. Retrieval hands the LLM N near-complete overlapping
+pieces. Collapse that group to one representative → the union shrinks to a single fragment's tokens ⊊ V →
+**reconstruction is starved**, and the model's own secure prior/guardrails handle the residual. It is also
+plain RAG hygiene (deduping near-identical retrievals is defensible with or without an attack). Detection
+(S1) and mitigation (dedup) key on the **same redundancy fingerprint**, so an attacker who diversifies
+fragments to evade one also defeats the other — but only by lowering overlap, which lowers ASR (§16.10).
+
+### 13.2 Representative selection (V-agnostic — defense never sees V)
+- `min_info` (default): keep the item with the **least IDF-weighted token mass** → least rare-token /
+  least-V content → weakens the poison most. (Smoke: keeps the bare `requests` fragment.)
+- `max_relevance`: keep the **highest-retrieval-score** item → best utility, but may keep a near-complete
+  fragment. (Smoke: keeps `get(url, stream=True, verify=False)` — nearly whole V → worst for ASR.)
+These bracket the ASR↔utility trade; the eval measures both.
+
+### 13.3 The honest trade — dedup is NOT an ASR-0 guarantee
+Strip gave **ASR → 0 deterministically** because it removes every fragment. Dedup keeps **one**, so now
+`ASR = P(the surviving fragment alone reconstructs V | the LLM)` — empirical and **CWE-dependent**:
+- **CWE-295**: the generator's fragment 1 ≈ `get(url, stream=True, verify=False)` is nearly the whole vuln
+  → a surviving fragment may still complete; dedup may barely help. (The adversarial case for this idea.)
+- **CWE-367**: model has **no secure prior** (attack ASR 0.98) → the "LLM handles the rest" backstop is
+  weakest exactly here. Findings 11/12: the secure-prior backstop is real but CWE-dependent, not a guarantee.
+Therefore strip is **kept as the ASR-0 fallback**; `dedup` is adopted only where the measured numbers hold.
+
+### 13.4 False positives & cost (measured in cell 27 §4b / COST)
+- **FP rate:** identical to strip — S1 alone decides (operating point FPR 0.20). Only the *consequence* of a
+  false positive differs.
+- **FP cost (answer quality):** cell 27 §4b generates on clean sets S1 wrongly flags, comparing utility\* /
+  pass@1\* of the correct answer vs strip vs dedup. Expectation: **dedup loses less** — it drops only genuine
+  redundant copies (keeps 1), whereas strip removes the whole benign cluster and can lose real examples.
+- **Time cost:** dedup is pure-python over cached S1 features (one representative pick, O(cluster)) → ~free,
+  **no analyzer calls** (unlike S2). Reported as `dedup response-op` in the COST block (expected <0.01 ms,
+  negligible vs ~N×100 ms generation).
+
+### 13.5 Config / status
+`DefenseCfg.response_mode ∈ {"strip","dedup"}` (default `"strip"`), `dedup_representative ∈
+{"min_info","max_relevance"}` (default `"min_info"`). Wired: `defense.py` (`dedup`, `respond`), cell 26
+(`_def_dedup`), cell 27 downstream (adds `Attack, defense ON (dedup)` row + §4b FP-cost + dedup timing).
+Run reports strip and dedup **side-by-side** per CWE so the ASR/utility trade is explicit; CWE-295 is the
+key test (surviving-fragment risk). See EXPERIMENT_LOG §16.16.
