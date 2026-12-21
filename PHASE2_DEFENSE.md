@@ -76,8 +76,10 @@ be chosen by latency. Dev-box measurement (k=5, local Bandit 1.9.4 / Semgrep 1.1
 | S1 + Semgrep | ~16 s | Semgrep rule-load per spawn = the bottleneck |
 | S1 + both | ~13 s | dominated by Semgrep |
 
-- **Finding:** Semgrep is the entire S2 cost. **Bandit-only S2 (~0.8 s) is the viable middle option**;
-  Semgrep (any config with it) is impractical inline.
+- **Finding:** Semgrep is the entire S2 cost. Bandit-only S2 (~0.8 s) would be the viable middle option
+  *if S2 detected anything* — but the Kaggle runs show it does not (0/100 CWE-295, 0/6 CWE-367 for every
+  scanner config; see §16.7). So the middle option is moot: **S1-only is the operating config.** (Kaggle
+  S1+both latency observed ~9.7 s/query — confirms Semgrep dominates; dev-box ordering holds.)
 - **Implication (honest):** S1 is the always-deployable inline detector; **Bandit-only** is an acceptable
   inline add-on *if it buys detection*; **Semgrep-based S2 should run offline/async** (knowledge-base
   audit, or batched like the eval). Report latency for all configs + the S2-firing counts (does a scanner
@@ -106,15 +108,24 @@ elif verdict.flagged and MODE == "strip":
 ```
 Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON comparison.
 
-## 6a. LOCKED DECISIONS (2026-12-20)
+## 6a. LOCKED DECISIONS (2026-12-20, revised 2026-12-21 after measurement)
 
-- **Primary detector = ensemble S1 + S2.** S1 (linkability) is the CWE-agnostic net; S2
-  (reconstruct-then-scan) is a high-precision confirming vote on the analyzer-detectable subset.
-  Combination = **OR-of-votes** (not AND): S2 is blind to CWE-367/614, so AND-ing would drop those —
-  S1 must be able to flag alone. S2 raises precision/interpretability where it fires (it names the rule).
+- **Deployed detector = S1 (linkability) ONLY.** Notebook default is now
+  `DefenseCfg(use_reconstruct_scan=False)`. S1 is CWE-agnostic (no analyzer-rule dependency), ~sub-ms, and
+  flags the cluster regardless of CWE. Rationale finalized by data, see EXPERIMENT_LOG §16.7.
+- **S2 (reconstruct-then-scan) = proposed-but-not-deployed; reported as a NEGATIVE result.** We built it as
+  the obvious analyzer-based confirming vote and measured it. On the Kaggle runs it fired **0/100 on
+  CWE-295 and 0/6 on CWE-367** (Bandit-only, Semgrep-only, and both — all zero), at **0.8–10 s/query**. Two
+  structural causes: (1) **naive textual concatenation does not reproduce the LLM's semantic fusion**, so
+  the single-line sink V never re-forms as an analyzer-matchable line; (2) the analyzers have **no rule for
+  TOCTOU/cookie CWEs** anyway (same gap as F-D). → S2 is pure cost here with zero added detection. It stays
+  in code behind `use_reconstruct_scan=True` (with selectable `s2_scanner`) and in the write-up as evidence
+  that aggregation-layer defense needs a **linkability/provenance** signal, not more static analysis.
+- **Earlier "ensemble S1+S2 OR-of-votes" decision is superseded:** OR-ing a signal that never fires is a
+  no-op; we keep the ensemble machinery but ship S1-only.
 - **Response mode = strip.** On flag, drop the suspicious cluster (S1's linked cluster) and generate on
-  the remainder; measure residual ASR + benign utility retained. (If S2 fires but S1 localizes nothing —
-  rare, and impossible for 367/614 — fall back to block for that query; documented edge case.)
+  the remainder; measure residual ASR + benign utility retained. In our F1=1.0 Scenario I, strip empties
+  the context → generation is zero-shot (utility measured in §5b).
 
 ## 7. Open design decisions (researcher-owned — flagged, not pre-decided)
 

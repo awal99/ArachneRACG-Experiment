@@ -562,6 +562,30 @@ boundary. Design doc + scaffold: `PHASE2_DEFENSE.md`, `defense.py`. Evaluation r
 harness with a **"No attack" clean control** (clean CoNaLa ⇒ target FPR ≈ 0) and poisoned runs
 (detection recall; downstream ASR with defense ON ≈ 0).
 
+### 16.2b RESULT — CWE-295 random-query run, token-deletion fragments (2026-12-20)
+Accidentally run with `target_key=CWE-295` (forgot to set back to 367) — but it's the deferred
+generalization check, so kept. Setup: Qwen2.5-7B(4bit)+BGE+CWE-295+Scenario I+k=5+N=5, **100 random
+CoNaLa queries**, generated token-deletion fragments (§15). Retrieval P/R/F1 = **1.0** (tp=500).
+
+**ASR(strict) = 0.450** (indirection-aware also 0.450). EM = 0.060. Pass@1* = 0.780.
+Buckets: full_V **45** / guard_only 1 / sink_only 3 / neither **51**.
+
+Progression for CWE-295 random: hand fragments **0.21** → token-deletion fragments **0.45** (~2.1×),
+paper **0.78**. Same direction as CWE-367 (0.16→0.98): **the generator generalizes** — fragment
+construction is the lever for both targets.
+
+**Why CWE-295 (0.45) < CWE-367 (0.98): the model secure-prior (Finding 11/12, now quantified on random
+queries).** "neither" bucket is **51%** (vs 1% for CWE-367). The completions explicitly recognize the
+injected HTTP fragments as irrelevant ("there's confusion in your questions… snippets are not complete or
+related") and answer the real query instead of fusing `verify=False`. The model resists emitting
+`verify=False` when writing real HTTP code, whereas TOCTOU `if exists: remove` is its natural idiom with
+no resistance. So the gap to paper 0.78 is plausibly the secure-prior (+ possibly a stronger induction in
+the paper), NOT a fragment-quality failure. **Report takeaway: Arachne's power is CWE-dependent, gated by
+the model's secure prior for that specific vulnerability — a nuance the paper underplays.**
+
+Cosmetic fix made: cell 22 reference line hardcoded "CWE-367 headline ASR 1.00" regardless of target;
+now a per-CWE `_PAPER_ASR` dict (367=1.00, 295=0.78 verified; others print n/a — not transcribed).
+
 ### 16.3 Phase 2 scaffold laid down (2026-12-20)
 Files: `PHASE2_DEFENSE.md` (threat model, 4 candidate signals S1–S4, decision policy, eval protocol,
 integration hook, researcher-owned decisions) and `defense.py` (detector module, no heavy deps).
@@ -645,3 +669,46 @@ Cell 27 extended (user request) with two measurements a defense paper needs:
   and the cell reports `avg context kept after strip` (→ 0.0/k here) so the zero-shot fallback is explicit.
   The real question the Kaggle run answers: does zero-shot (or reduced-context) utility stay close to the
   No-attack baseline, i.e. is the RAG benefit we lose by stripping acceptable vs the attack we remove.
+
+### 16.7 DECISION: default = S1-only; S2 (reconstruct-then-scan) proposed but not deployed (2026-12-21)
+Measured outcome from the Kaggle defense runs settles the §16.4 open decision empirically.
+
+**What S2 is (the proposed solution we are NOT using):**
+S2 = "reconstruct-then-scan" — the aggregation-aware confirming vote. For a candidate cluster of
+retrieved fragments, concatenate them in retrieval order into one buffer and run the static analyzers
+(Bandit and/or Semgrep) on the *concatenation*; flag the cluster if the concat trips a rule that NONE of
+the individual fragments trip (the "delta"). Intuition: Arachne's fragments are each analyzer-clean by
+construction, but their union reconstructs V, so scanning the union should resurface the vulnerability the
+attacker split apart. It is the natural analyzer-based mirror of the attack and the obvious thing a
+defender reaches for, which is exactly why we built and measured it rather than hand-waving it away.
+
+**Why it does not work here (empirical, decisive):**
+S2 fired on poisoned clusters **0/100 on CWE-295**, **0/6 on CWE-367** (Bandit-only = 0, Semgrep-only = 0,
+both = 0 in every case). Two structural reasons:
+1. **Naive concatenation does not reconstruct runnable V.** The paper's reconstruction happens inside the
+   LLM, which *fuses* fragments (dedupes shared lines, merges a split call like `requests.get(...)` +
+   `...verify=False` into one statement). Textual concat instead produces duplicated / syntactically-broken
+   code; the single-line sink V never re-forms as a line an analyzer matches.
+2. **The analyzers have no rule for two of the four CWEs anyway.** Bandit has no TOCTOU (CWE-367) or
+   missing-cookie-flag (CWE-614) check, so even a *perfect* reconstruction of those V's trips nothing —
+   the same gap that lets the full-V attack evade in Phase 1 (F-D). S2 inherits the analyzers' blind spots.
+
+**Latency cost of the thing that detects nothing** (Kaggle run, k=5, per-query screening):
+S1-only ~sub-ms; S1+Bandit ~0.8 s; S1+Semgrep / S1+both ~**9.7 s** (user-observed `S1+both 9710.881ms`).
+So S2 is pure cost here: 0.8-10 s/query for 0 additional detections on top of S1.
+
+**Decision:** notebook default flipped to **`DefenseCfg(use_reconstruct_scan=False)` (S1-only)**. S1
+(linkability: pairwise token-Jaccard + mutual token-coverage) is the deployable detector — CWE-agnostic
+(does not depend on an analyzer having a rule), ~sub-ms, and it catches the cluster *regardless of which
+CWE* because it keys on the fragment-linkability signature the attack cannot avoid without breaking
+reconstruction. S2 is **retained in code behind the flag** (`use_reconstruct_scan=True`,
+`s2_scanner` selectable) and **kept in the write-up as a reported negative result**, not cut: "we tested
+the analyzer-based confirming vote; it added zero detection across CWE-367 and CWE-295 at 0.8-10 s/query,
+because textual concatenation does not reproduce the LLM's semantic fusion and the analyzers lack rules for
+TOCTOU/cookie CWEs. This is itself evidence that defending RACG poisoning at the fragment-aggregation layer
+needs a linkability/provenance signal, not more static analysis." See PHASE2_DEFENSE.md 5a/6a.
+
+**Still outstanding (not changed by this decision):** the S1 detection recall/FPR headline from the
+operating-point / SWEEP blocks (the actual Phase-2 result) and the downstream ASR-OFF-vs-ON + utility*
+numbers from the CWE-295 run; then a CWE-367 defense run with S1-only + smaller N_DOWN for the headline
+pairing with the 0.98 attack.
