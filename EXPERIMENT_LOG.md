@@ -784,3 +784,20 @@ operates on weighted values and will reveal the new FPR/recall ROC. **Next Kaggl
 IDF on, N_DOWN=30** -> expect recall still ~1.0 with FPR materially lower than 0.43-0.73. If recall dips
 (possible if some fragment pairs share few rare tokens), fall back by raising thresholds or add the
 min_cluster lever (the still-available alternative, not yet tested). Update 16.8's numbers once re-measured.
+
+### 16.10 Generalization analysis + strengths/weaknesses (2026-12-21)
+Triggered by the MSc research proposal (Fragment-Complementarity Scoring). Full analysis =
+PHASE2_DEFENSE.md §9 (generalization & threat coverage) and §10 (strengths/weaknesses). Key points:
+- **The proposal's core method (reconstruct union -> check for complete sensitive pattern) = our S2**,
+  which we disproved (fired 0; §16.7-16.8). Keep the proposal's *thesis* (complementarity is the causal
+  discriminator, paper's 0.77/0.33/0.21) but use our *mechanism* (S1 structural linkability, no reconstruction).
+- **S1 generalizes strongly** across CWEs and the Arachne family (payload-agnostic, analyzer-rule-free —
+  covers analyzer-blind 367/614). **Weak** against minimal/disjoint fragments, lexical diversification
+  (synonyms/rename — S1 is lexical), single-doc/low-N, prose poisoning, and distributed low-overlap attacks.
+- **Defensible generalization argument:** evading S1 means lowering linkability, which lowers ASR (0.77->0.21)
+  -> S1 forces a trade of attack success for stealth.
+- **Adopt from proposal (not previously considered):** add **S4 = retrieval-tail contrast** (RAGSieve-style:
+  top-k vs ranks 6-20 of same retrieval) as the ONE orthogonal signal covering S1's low-overlap blind spots +
+  lowering FPR; reuses retriever embeddings. Also adopt detection-not-prevention framing and the
+  rule/PPL/hybrid/CodeGuarder baselines. Target generalizable defense = **S1 + S4**.
+- Strengths/weaknesses captured in PHASE2_DEFENSE.md §10 (running assessment).

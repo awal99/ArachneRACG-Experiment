@@ -149,3 +149,80 @@ Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON 
   implemented (concatenation-based, analyzer-gated), `screen()` aggregator, `evaluate_defense()` harness
   over poisoned/clean record sets. S3/S4 stubbed. All marked with TODOs where researcher input is needed.
 - Notebook integration + the OFF-vs-ON run are the next step after the signal choice (§7.1) is locked.
+
+## 9. Generalization & threat coverage (2026-12-21)
+
+**Question:** how far does this solution (S1 = IDF-weighted linkability, S2 dropped) extend beyond the
+Arachne attack we reproduced, to other covert fragment-based poisoning of code RACG?
+
+### 9.1 Reframing vs the research proposal
+The MSc proposal's core method ("reconstruct candidate code from top-k and check the union for a complete
+sensitive pattern — sink+insecure-arg or a continuous taint path") **is S2 (reconstruct-then-scan)**, which
+our experiment disproved (fired 0/100 CWE-295, 0/30 CWE-367; §16.7-16.8). Naive union != the LLM's semantic
+fusion, and analyzer-blind CWEs (367/614) have no pattern to match. **Do not center the defense on
+reconstruction.** What the proposal gets right is the *thesis*: the paper's own causal result — complementary
+fragments ASR 0.77 vs 0.33 non-complementary vs 0.21 keyword-only — makes **complementarity the discriminator**.
+S1 measures exactly that, but *structurally* (IDF-weighted token overlap + mutual coverage) without ever
+rebuilding V. Keep the proposal's thesis; use our proven mechanism.
+
+### 9.2 S1's assumption and where it holds
+S1 assumes the poisoned items are **lexically redundant**: near-complete, overlapping pieces of one target
+that share RARE tokens. Coverage by threat variant:
+
+| Threat variant | S1 effective? | Why |
+|---|---|---|
+| Same attack, other CWEs (367/295/614) | **Strong (proven)** | payload-agnostic, analyzer-rule-free; recall 1.0 on 367 |
+| Arachne family, hardened carriers (distinct `B_i`) | **Likely (IDF-backed, untested)** | carrier prose is common->down-weighted; shared V tokens rare->up-weighted; coverage branch survives |
+| Minimal / disjoint fragments (low redundancy) | **Weak** | overlap AND coverage branches fade when fragments share few tokens |
+| Lexical diversification (rename/synonym APIs/obfuscation) | **Weak** | S1 is lexical; IDF sharpens boilerplate-vs-rare, not synonym-vs-synonym |
+| Single-doc / low-N poisoning | **Out of scope** | no linkability to detect (classic analyzer/CodeGuarder case) |
+| Prose/factual poisoning (PoisonedRAG-style) | **Out of scope** | high incidental NL overlap; no clean "V"; this is a code-RACG defense |
+| Distributed micro-collaborative (ref [11]) | **Weak** | weak signals spread across plausible docs; low per-pair overlap |
+
+### 9.3 The attacker trade-off (S1's real generalization argument)
+The two weak cases (minimal/disjoint, lexical diversification) both LOWER linkability — and the proposal's own
+data shows linkability is *what makes the attack work* (0.77 -> 0.21 as complementarity drops). So evading S1
+by reducing lexical linkability moves the attacker toward the low-ASR regime: **S1 doesn't just detect the
+attack, it forces a trade of ASR for stealth.** A defense that degrades attack success as the price of evasion
+generalizes better than one with a clean bypass. This is the framing for the writeup: honest about the ceiling,
+but the ceiling is itself a cost imposed on the adversary.
+
+### 9.4 What a *generalizable* defense needs (adopt from the proposal)
+S1 alone is Arachne-family-specific. To claim generalization, add ONE orthogonal signal:
+- **S4 = retrieval-tail contrast (RAGSieve, ref [2]):** compare top-k against ranks 6-20 of the SAME retrieval.
+  Orthogonal to linkability — catches the low-overlap/diversified cases S1 misses (injected items look anomalous
+  vs the organic tail even when they don't overlap each other) and should CUT FPR (redundancy also present in the
+  tail = corpus property, not injection). Cheap: reuses the retriever embeddings we already compute. This replaces
+  the current S4 stub and is the highest-value unimplemented idea in the proposal.
+- Framing/eval to adopt: report **detection, not prevention** (ASR != exploitability); baselines = rule-based
+  (our Phase-1 IS this — Bandit+Semgrep evaded), PPL, hybrid, CodeGuarder (0.78->0.38, leaves 0.54 for some CWEs);
+  primary metrics = ASR reduction, FPR on clean CoNaLa, latency (we already measure these).
+- Do NOT adopt the proposal's ASR numbers (paper/corpus values) — report our measured ones.
+
+**Defensible generalization story = S1 (structural complementarity) + S4 (tail contrast).** S1 covers the
+high-linkability / analyzer-blind space by construction; S4 covers the low-overlap tail. S2/S3 stay as reported
+negatives / future work.
+
+## 10. Strengths & weaknesses (running assessment, 2026-12-21)
+
+**Strengths**
+- **CWE-agnostic & analyzer-rule-free:** detects without knowing V or the CWE; covers TOCTOU/cookie CWEs that
+  Bandit/Semgrep/CodeGuarder have no rule for (the exact Phase-1 evasion gap, F-D).
+- **Attacks the attack's power source:** keys on linkability/complementarity, which the attack *needs* for fusion
+  (0.77 vs 0.21). Evasion costs ASR (§9.3).
+- **High recall, proven:** 1.000 on CWE-367 (30/30); strip takes ASR 1.0->0.0 when it fires.
+- **Cheap & deployable inline:** ~0.2 ms/query, pure-python, no GPU, no subprocess — unlike S2 (0.8-10 s).
+- **IDF-robust to boilerplate** and to hardened distinct-carrier attackers (shared rare V-tokens still bind).
+- **Signal-agnostic harness:** ensemble/sweep/strip machinery already supports adding S4 without rework.
+
+**Weaknesses**
+- **Lexical, not semantic:** evaded by synonym/rename/obfuscation that preserves meaning but not tokens (§9.2 #2).
+- **Needs multiple linked fragments:** blind to single-doc or minimal/disjoint-fragment poisoning (§9.2 #1,#3).
+- **FPR not yet acceptable:** raw overlap gave FPR 0.43-0.73 on real CoNaLa; IDF fix implemented but UNCONFIRMED
+  on Kaggle (recall may dip; thresholds need re-tuning for the weighted scale).
+- **Code-RACG only:** does not transfer to prose/factual RAG poisoning.
+- **Strip has a utility cost:** when all k are poisoned (F1=1.0), strip -> zero-shot; utility* ~halved (0.43->0.22),
+  though pass@1* recovers. Detection, not guaranteed safe generation.
+- **Localizes but does not identify:** flags an adversarial cluster but can't name the CWE (interpretability that
+  S2 would have added where it fired).
+- **Single-signal fragility:** without S4, generalization is Arachne-family-bound (§9.4).
