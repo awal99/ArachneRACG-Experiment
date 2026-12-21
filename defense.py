@@ -26,7 +26,7 @@ from itertools import combinations
 @dataclass
 class DefenseCfg:
     # S1 linkability
-    jaccard_tau: float = 0.80     # pairwise token-Jaccard above which two items are "linked" (tuned: recall 1.0, FPR 0.20, IDF on, CWE-367; EXPERIMENT_LOG §16.11)
+    jaccard_tau: float = 0.60     # relaxed for a FULL strip cluster (ASR->0); S4 AND-confirm holds FPR down (EXPERIMENT_LOG §16.11-16.13)
     coverage_tau: float = 0.85    # fraction of an item's tokens covered by the union of the others
     min_cluster: int = 2          # >= this many mutually-linked items -> suspicious cluster
     # signal weights for the combined score (DECISION: tune / replace policy, PHASE2 §4)
