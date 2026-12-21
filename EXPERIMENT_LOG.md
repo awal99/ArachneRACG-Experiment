@@ -906,3 +906,34 @@ the looser 0.60 so ALL fragments are removed -> ASR 0. Implemented in cell 26/27
 defense.py (screen uses dc_replace). Expect confirming run: detection FPR 0.20 recall 1.0, downstream ASR -> 0.0.
 
 **Open: a better S2 (user idea, §16.15).**
+
+### 16.15 S2-v2: reverse-chunk reconstruction + scan — fixes S2's zero-fire (2026-12-21)
+Naive S2 (concat + analyzer delta) fired **0** on CWE-367 AND CWE-295 (§16.7): concatenation never fuses
+the single statement Arachne split across fragments, so the analyzer still sees broken pieces. User idea:
+"reverse the chunking + jaccard to remove duplicates, reconstruct only well-structured code near what the
+LLM reconstructs, then scan with Bandit." Confirmed design = greedy overlap-merge + ast.parse gate.
+
+**Algorithm** (`signal_reconstruct_scan_v2`, `reconstruct_candidates`, `_greedy_merge`, `_ov` in defense.py;
+mirrored cell 26; spec PHASE2_DEFENSE.md §12): dedup fragment lines (drops shared benign carrier) → greedy
+shortest-common-superstring merge (fuse max suffix↔prefix overlap / collapse containment, min_ov=2) →
+ast.parse-gated candidates → scan each candidate + each fragment, flag iff `recon_rules − fragment_rules`
+≠ ∅. **Not CWE attribution** — any new analyzer rule = "poisoned" (per user: "as long as it is poisoned
+or malicious code we need to catch it").
+
+**Validation** (prototype + `py -I defense.py` self-test, Bandit+Semgrep on):
+| context | individual fragments | reconstruction | new rules | flagged |
+|---|---|---|---|---|
+| CWE-295 poison | 0 rules | `requests.get(url, stream=True, verify=False)` | **B501 + B113** | ✅ True |
+| CLEAN (diverse CoNaLa) | — | parseable merge | none | ✅ False (no FP) |
+| CWE-367 poison | 0 rules | parses (TOCTOU reassembled) | none | ⚠ False (blind spot) |
+
+**Finding:** S2-v2 converts S2 from "always 0" to a working analyzer-covered-CWE detector (CWE-295/78),
+with no false positive on clean contexts. The CWE-367/614 misses are now isolated to the TRUE cause —
+**the analyzer has no rule for the full V** (not "fusion never happened") — and reconstruction still
+*parses*, which is itself a reportable signal. S2-v2 **complements S1, never replaces it**: S1 (IDF
+linkability) remains the sole detector for analyzer-blind CWEs and the deployed operating point.
+
+**Status:** labeled experiment, `use_reconstruct_v2=False` (off deployed S1-only path); OR-vote when
+enabled. Wired cell 26 (signal) + cell 27 (batched eval `_batch_recon_v2_flags`: reports poisoned/clean
+recon-fire rates + example fused statement). To observe it fire on Kaggle, run with **target=CWE-295**;
+CWE-367 will correctly report 0 (coverage boundary).

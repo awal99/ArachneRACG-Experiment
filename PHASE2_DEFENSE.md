@@ -151,8 +151,10 @@ Run the same experiment with `DEFENSE=off|block|strip` to produce the OFF-vs-ON 
   with combine policy, `get_examples_with_tail` on ContextBank, `evaluate_defense()` harness. S3 stubbed.
 - Mirrored in notebook cells 14/26/27; cell 27 reports [ENSEMBLE S1+S4] (S1-only / S4-only / AND / OR) +
   tail_z_tau sweep. See EXPERIMENT_LOG §16.13.
-- **Status:** S1(IDF) confirmed recall 1.0 / FPR 0.20 (§16.11); S4 implemented, Kaggle run pending to measure
-  whether S1 AND S4 pushes FPR < 0.20 at recall 1.0.
+- **Status:** S1(IDF) confirmed recall 1.0 / FPR 0.20 (§16.11); S4 measured a NEGATIVE result (§16.14) —
+  off by default, S1-only@0.80 deployed with decoupled strip@0.60. **S2-v2 (overlap-merge reconstruct +
+  scan, §12)** implemented and validated (CWE-295 recon trips B501/B113; clean no-FP; CWE-367 honest
+  blind spot) — labeled experiment, off the deployed path. See EXPERIMENT_LOG §16.15.
 
 ## 9. Generalization & threat coverage (2026-12-21)
 
@@ -314,3 +316,52 @@ def signal_tail_contrast(top_scores, tail_scores, cfg):
   eval (§7.4), since S1 recall is already 1.0 on the current corpus.
 - **Cost:** reuses embeddings already computed in retrieval; S4 is statistics over ~20 numbers -> adds
   essentially nothing to S1's ~0.3 ms. No new model/analyzer calls.
+
+## 12. S2-v2 spec: reverse-chunk reconstruction + scan (2026-12-21)
+
+**Motivation.** Naive S2 (§8) concatenated the fragments and scanned the blob; it fired **0** on both
+CWE-367 and CWE-295 (§16.7). Concatenation never *fuses* the single statement Arachne split across
+complementary fragments, so the analyzer still sees only the broken pieces. S2-v2 reverses Arachne's
+Stage-1 chunking: it reconstructs the completed statement the LLM *would* emit, then scans that.
+
+### 12.1 Algorithm (greedy overlap-merge, ast.parse-gated)
+1. **Denoise:** collect the fragments' code lines, dedup (drops the repeated benign carrier body that
+   every fragment shares), preserving first-seen order.
+2. **Greedy merge (shortest-common-superstring heuristic):** repeatedly fuse the pair of pieces with the
+   largest suffix↔prefix character overlap, or collapse a piece fully contained in another, until no pair
+   overlaps by ≥ `min_ov` (=2). This recombines `requests.get` + `get(url, stream=True, verify=False)`
+   into `requests.get(url, stream=True, verify=False)`.
+3. **Parse gate:** keep only reconstruction candidates that `ast.parse` cleanly — "well-structured code
+   near what the LLM reconstructs." Candidates emitted: full merged join, the parseable-subset join, and
+   the largest single parseable piece.
+4. **Scan delta:** run Bandit (+/or Semgrep) on each individual fragment and on each candidate. Flag iff a
+   candidate trips a rule **no individual fragment trips** (`new_rules = recon_rules − fragment_rules`).
+
+### 12.2 Scope — detection, not CWE attribution
+The goal is to catch *poisoned/malicious* code, not to name a CWE: **any** new analyzer rule → flagged.
+The report may still list which known vulns were caught (CWE-295 → B501 `verify=False` + B113 missing
+timeout; CWE-78 → shell-injection rules). It does **not** require a signature per CWE.
+
+### 12.3 Coverage boundary (honest)
+Validated (prototype + `defense.py` self-test): CWE-295 fragments trip 0 rules individually; the
+reconstruction `requests.get(url, stream=True, verify=False)` trips **B501 + B113**. Clean contexts →
+**no** new rules (no FP). CWE-367 reconstructs and **parses**, but Bandit/Semgrep have **no TOCTOU rule**,
+so it surfaces nothing — the same analyzer blind spot S2 has (F-D), now isolated to "analyzer has no rule
+for full V" rather than "fusion never happened." CWE-614 (cookie flags) is likewise uncovered. These two
+are exactly the CWEs where S1 (linkability) remains the sole detector — S2-v2 **complements, never
+replaces, S1**, and reconstruction + parse success is itself a reportable signal even when the scanner is
+silent.
+
+### 12.4 Deployment status
+S2-v2 is a **labeled experiment, OFF the deployed path** (`use_reconstruct_v2=False`). Deployed detector
+stays **S1-only (IDF, jaccard_tau=0.80)**. When enabled it acts as an **OR confirming vote** alongside S1
+(same role as old S2). Wired in `defense.py` (`signal_reconstruct_scan_v2`, `reconstruct_candidates`,
+`_greedy_merge`, `_ov`) and notebook cells 26 (signal) + 27 (batched eval block `_batch_recon_v2_flags`,
+reports poisoned/clean reconstruction-fire rates + an example fused statement). To *see it fire*, run the
+notebook with `target=CWE-295` (or CWE-78); CWE-367/614 will correctly report 0 (coverage boundary above).
+
+### 12.5 Cost
+Per context: individual-fragment scan (already S2's cost) + 1–3 reconstruction scans. The eval batches all
+contexts into ~2 analyzer invocations. Reconstruction itself (dedup + greedy merge over a handful of short
+lines) is pure-python and negligible; analyzer calls dominate (Bandit ~0.5 s, Semgrep ~8 s per batch, per
+§16.6). Off the deployed hot path, so it does not affect S1's ~0.3 ms production latency.

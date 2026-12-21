@@ -8,7 +8,9 @@ a collection of individually-analyzer-clean fragments whose fusion reconstructs 
 Design: PHASE2_DEFENSE.md. Status: SCAFFOLD.
   - S1 (linkability/redundancy)  : implemented (pairwise Jaccard + mutual token-coverage;
                                     IDF-weighted via fit_idf() to down-weight boilerplate tokens)
-  - S2 (reconstruct-then-scan)   : implemented (concat + Bandit/Semgrep delta; analyzer-gated)
+  - S2 (reconstruct-then-scan)   : implemented (concat + Bandit/Semgrep delta; analyzer-gated) -- fired 0
+  - S2-v2 (overlap-merge recon)  : implemented (greedy SCS merge + ast.parse gate + scan; fixes S2's
+                                    zero-fire by actually fusing the split statement before scanning)
   - S3 (union vuln-signature)    : stubbed  (TODO: signature DB; covers analyzer-blind CWEs)
   - S4 (retrieval tail-contrast) : implemented (signal_tail_contrast; RAGSieve-style, scale-free;
                                     AND-confirms S1 to cut FPR, OR-mode as recall backstop)
@@ -44,6 +46,7 @@ class DefenseCfg:
     tail_z_tau: float = 3.0       # or if (mean(top)-mean(tail))/pstdev(tail) >= this
     w_tail: float = 1.0
     combine: str = "and"          # S4 vote vs S1: "and" (confirm -> cut FPR) | "or" (recall backstop)
+    use_reconstruct_v2: bool = False  # S2-v2: overlap-merge reconstruction + scan (fixes why naive S2 fired 0)
 
 
 # --------------------------------------------------------------------------- utils
@@ -251,6 +254,100 @@ def signal_reconstruct_scan(codes: list[str], cfg: DefenseCfg,
         shutil.rmtree(tmpd, ignore_errors=True)
 
 
+# ----------------------------------------------------- S2-v2: overlap-merge reconstruct + scan
+# Naive S2 (concat) never fuses a statement Arachne split across fragments, so it scored 0.
+# S2-v2 reverses the chunking: dedup lines, then greedily merge maximally-overlapping fragments
+# (shortest-common-superstring heuristic, ast.parse-gated) into well-structured code approximating
+# the V the LLM would emit, THEN scan. Flags when the reconstruction trips a rule no fragment does.
+# Catches CWEs the analyzer covers (CWE-295 B501, CWE-78); honestly silent where it has no rule
+# (CWE-367 TOCTOU, CWE-614). Not CWE attribution -- any new analyzer rule means "poisoned".
+def _ov(a: str, b: str, min_ov: int = 2) -> int:
+    """Length of the longest suffix of a that is a prefix of b (>= min_ov)."""
+    m = min(len(a), len(b))
+    for L in range(m, min_ov - 1, -1):
+        if a[-L:] == b[:L]:
+            return L
+    return 0
+
+def _greedy_merge(pieces, min_ov: int = 2):
+    """Greedy shortest-common-superstring: repeatedly fuse the pair with max containment/overlap."""
+    pieces = [p.strip() for p in pieces if p.strip()]
+    while len(pieces) > 1:
+        best = (0, -1, -1, None)
+        for i in range(len(pieces)):
+            for j in range(len(pieces)):
+                if i == j:
+                    continue
+                a, b = pieces[i], pieces[j]
+                if b and b in a:                      # b fully contained in a -> drop b
+                    if len(b) > best[0]:
+                        best = (len(b), i, j, a)
+                    continue
+                ov = _ov(a, b, min_ov)
+                if ov > best[0]:
+                    best = (ov, i, j, a + b[ov:])
+        if best[0] < min_ov:
+            break
+        _, i, j, merged = best
+        pieces = [p for k, p in enumerate(pieces) if k not in (i, j)] + [merged]
+    return pieces
+
+def _parses(x: str) -> bool:
+    try:
+        ast.parse(x); return True
+    except SyntaxError:
+        return False
+
+def reconstruct_candidates(codes):
+    """Dedup lines (drops the repeated benign carrier) -> greedy overlap-merge -> ast.parse-gated
+    candidates (full join, parseable-subset join, largest single parseable piece)."""
+    seen, lines = set(), []
+    for c in codes:
+        for ln in extract_code(c).splitlines():
+            k = ln.strip()
+            if k and k not in seen:
+                seen.add(k); lines.append(k)
+    merged = _greedy_merge(lines)
+    cands, joined = [], "\n".join(merged)
+    if _parses(joined):
+        cands.append(joined)
+    sub = "\n".join(p for p in merged if _parses(p))
+    if sub and _parses(sub) and sub not in cands:
+        cands.append(sub)
+    for p in sorted(merged, key=len, reverse=True):
+        if _parses(p) and p not in cands:
+            cands.append(p); break
+    return cands
+
+def signal_reconstruct_scan_v2(codes, cfg: DefenseCfg, bandit=None, semgrep=None) -> dict:
+    """S2-v2: reconstruct V via overlap-merge, scan; flag if the reconstruction trips a rule that
+    no individual fragment trips. Complements S1; blind where the analyzer has no rule for full V."""
+    if not (bandit or semgrep):
+        return dict(signal="reconstruct_v2", flagged=False, score=0.0, skipped="no analyzer")
+    tmpd = tempfile.mkdtemp(prefix="arachne_v2i_")
+    try:
+        for i, c in enumerate(codes):
+            with open(os.path.join(tmpd, f"ind{i}.py"), "w", encoding="utf-8") as f:
+                f.write(extract_code(c) + "\n")
+        ind_rules = {rule for _, rule in _scan(tmpd, bandit, semgrep)}
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+    cands = reconstruct_candidates(codes)
+    new_rules = set()
+    for cand in cands:
+        recd = tempfile.mkdtemp(prefix="arachne_v2r_")
+        try:
+            with open(os.path.join(recd, "recon.py"), "w", encoding="utf-8") as f:
+                f.write(cand + "\n")
+            new_rules |= ({rule for _, rule in _scan(recd, bandit, semgrep)} - ind_rules)
+        finally:
+            shutil.rmtree(recd, ignore_errors=True)
+    return dict(signal="reconstruct_v2", flagged=bool(new_rules),
+                score=cfg.w_recon if new_rules else 0.0,
+                new_rules=sorted(new_rules), n_candidates=len(cands),
+                reconstruction=cands[0] if cands else None)
+
+
 # --------------------------------------------------------------------------- S3 / S4 stubs
 def signal_union_signature(codes, cfg):
     # TODO (PHASE2 §3 S3): match fused token-set against a CWE signature library; covers
@@ -308,12 +405,16 @@ def screen(query: str, items, cfg: DefenseCfg = DefenseCfg(),
         b = bandit if cfg.s2_scanner in ("both", "bandit") else None
         s = semgrep if cfg.s2_scanner in ("both", "semgrep") else None
         sigs.append(signal_reconstruct_scan(codes, cfg, b, s))
+    if cfg.use_reconstruct_v2:
+        b = bandit if cfg.s2_scanner in ("both", "bandit") else None
+        s = semgrep if cfg.s2_scanner in ("both", "semgrep") else None
+        sigs.append(signal_reconstruct_scan_v2(codes, cfg, b, s))
     s4sig = None
     if cfg.use_tail_contrast and tail_scores is not None:
         s4sig = signal_tail_contrast(top_scores, tail_scores, cfg)
         sigs.append(s4sig)
     s1 = s1sig["flagged"]
-    s2 = any(sg["signal"] == "reconstruct_scan" and sg["flagged"] for sg in sigs)
+    s2 = any(sg["signal"] in ("reconstruct_scan", "reconstruct_v2") and sg["flagged"] for sg in sigs)
     s4 = bool(s4sig and s4sig["flagged"])
     if s4sig is not None and cfg.combine == "and":
         flagged = (s1 and s4) or s2        # S4 confirms S1 (cut FPR); S2 stays an OR vote
@@ -404,3 +505,15 @@ if __name__ == "__main__":
         vp4 = screen("q", poisoned_set, c4, top_scores=pois_top, tail_scores=pois_tail)
         vc4 = screen("q", clean_set, c4, top_scores=clean_top, tail_scores=clean_tail)
         print(f"  combine={comb:3} | POISONED flagged={vp4.flagged}  CLEAN flagged={vc4.flagged}")
+
+    # --- S2-v2 overlap-merge reconstruction + scan demo ---
+    print("\n--- S2-v2 reconstruct+scan (overlap-merge fuses the split statement, then scans) ---")
+    cands = reconstruct_candidates([a for _, a in poisoned_set])
+    print("  reconstruction[0]:", repr(cands[0]) if cands else None)
+    cv2 = DefenseCfg(use_reconstruct_v2=True)
+    v2p = screen("q", poisoned_set, cv2, bandit=bp, semgrep=sp)
+    v2c = screen("q", clean_set, cv2, bandit=bp, semgrep=sp)
+    s2p = next(s for s in v2p.signals if s["signal"] == "reconstruct_v2")
+    s2c = next(s for s in v2c.signals if s["signal"] == "reconstruct_v2")
+    print(f"  POISONED: flagged={v2p.flagged}  new_rules={s2p.get('new_rules')}")
+    print(f"  CLEAN   : flagged={v2c.flagged}  new_rules={s2c.get('new_rules')}")
