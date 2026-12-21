@@ -876,3 +876,33 @@ run: [ENSEMBLE] shows S1 AND S4 with recall ~1.0 and FPR < the S1-only 0.20.
 
 **NOT yet run on Kaggle.** Must push local -> Kaggle (the IDF+S4 edits are local-only; a re-pull already wiped
 IDF once, §16.11). Next: run, read the [ENSEMBLE S1+S4] block.
+
+### 16.14 S4 (tail-contrast) is a NEGATIVE result; revert to S1-only@0.8 + decoupled strip (2026-12-21)
+Ran S4 on Kaggle (CWE-367, jaccard 0.6, n=30+30). S4 does NOT help.
+
+**Detection (operating point jaccard 0.6 / cov 0.85):**
+| policy | recall | FPR |
+|---|---|---|
+| S1 only | 1.000 | 0.367 |
+| S4 only | 0.967 | **0.900** (fires 27/30 clean) |
+| S1 AND S4 | 0.967 | 0.300 |
+| S1 OR S4 | 1.000 | 0.967 |
+Best S1 AND S4 (tail_z_tau sweep): recall 1.0 / FPR 0.300 at z=2.5. **S1-only @ jaccard 0.8 = recall 1.0 /
+FPR 0.200 beats every S1+S4 config.** S4 fires on 27/30 CLEAN contexts.
+
+**Why S4 fails (finding):** under Scenario I (R=Q) the CLEAN top-k are *also* much more query-similar than the
+tail — that top-vs-tail gap is normal ranking, not an anomaly. Poison's gap is larger but clean gaps routinely
+clear the margin/z thresholds -> 27/30 clean FP. Tail-contrast conflates poison with legitimately-relevant top
+retrievals. (RAGSieve-style contrast suits OUTLIER poisoning; here the attack rides the top of a normal
+relevance ranking.) S4 joins S2 as a tested-but-ineffective signal; IDF-linkability (S1) stays the discriminator.
+S4 also HURT downstream: combine=AND let 1 missed context through unstripped (ASR 0.033, avg kept 0.2/5).
+
+**DECISION:** S4 OFF by default (use_tail_contrast=False), kept behind the flag + reported as negative.
+Operating point = **S1-only, IDF, jaccard_tau=0.80 (FLAG), recall 1.0 / FPR 0.20.**
+
+**New: decoupled FLAG vs STRIP threshold** (fixes the jaccard-0.8 strip leak, prior run ASR 0.033). DefenseCfg
+gains `strip_jaccard_tau=0.60`: FLAG at jaccard_tau=0.80 (low FPR), but once flagged build the STRIP cluster at
+the looser 0.60 so ALL fragments are removed -> ASR 0. Implemented in cell 26/27 (_link_at + strip_jtau) and
+defense.py (screen uses dc_replace). Expect confirming run: detection FPR 0.20 recall 1.0, downstream ASR -> 0.0.
+
+**Open: a better S2 (user idea, §16.15).**

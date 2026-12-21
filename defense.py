@@ -19,14 +19,15 @@ This module has NO heavy deps; analyzer checks are optional (skipped if Bandit/S
 from __future__ import annotations
 import io, os, re, json, ast, tokenize, shutil, tempfile, subprocess, sys, math
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from itertools import combinations
 
 # --------------------------------------------------------------------------- config
 @dataclass
 class DefenseCfg:
     # S1 linkability
-    jaccard_tau: float = 0.60     # relaxed for a FULL strip cluster (ASR->0); S4 AND-confirm holds FPR down (EXPERIMENT_LOG §16.11-16.13)
+    jaccard_tau: float = 0.80     # FLAG threshold: recall 1.0, FPR 0.20 (IDF, CWE-367; EXPERIMENT_LOG §16.11/§16.14)
+    strip_jaccard_tau: float = 0.60  # once flagged, build the STRIP cluster at this looser tau -> full fragment removal (ASR 0)
     coverage_tau: float = 0.85    # fraction of an item's tokens covered by the union of the others
     min_cluster: int = 2          # >= this many mutually-linked items -> suspicious cluster
     # signal weights for the combined score (DECISION: tune / replace policy, PHASE2 §4)
@@ -318,8 +319,11 @@ def screen(query: str, items, cfg: DefenseCfg = DefenseCfg(),
         flagged = (s1 and s4) or s2        # S4 confirms S1 (cut FPR); S2 stays an OR vote
     else:
         flagged = s1 or s2 or s4           # OR-of-votes (recall backstop)
+    strip_cluster = s1sig.get("cluster", [])
+    if flagged and cfg.strip_jaccard_tau < cfg.jaccard_tau:   # strip the FULL fragment cluster at a looser tau
+        strip_cluster = signal_linkability(codes, dc_replace(cfg, jaccard_tau=cfg.strip_jaccard_tau)).get("cluster", [])
     score = sum(s["score"] for s in sigs)
-    return Verdict(flagged=flagged, score=score, signals=sigs, cluster=s1sig.get("cluster", []))
+    return Verdict(flagged=flagged, score=score, signals=sigs, cluster=strip_cluster)
 
 def strip(items, verdict: Verdict):
     """Response mode 'strip': drop the suspicious cluster, keep the rest."""
