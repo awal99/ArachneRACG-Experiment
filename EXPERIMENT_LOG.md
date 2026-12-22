@@ -1003,7 +1003,10 @@ analyzer calls. (Reference this run's latencies: S1 0.57 ms, S1+Bandit 528 ms, S
 
 **Also from this run — detection (reconfirms §16.11):** S1-only @ jaccard 0.80 = recall 1.000 / FPR 0.200.
 Sweep shows **coverage_tau 0.90 → FPR 0.133 at recall 1.0** (vs 0.85 → 0.20) — a free operating-point tighten
-worth adopting. S4 still fires 27/30 clean (stays off); S2 & S2-v2 still 0/30 (CWE-367 blind spot, correct).
+(recall held across the whole coverage sweep 0.90→1.00). **ADOPTED: coverage_tau default 0.85 → 0.90** in
+cell 26 + defense.py (new operating point jaccard_tau=0.80 / coverage_tau=0.90 → recall 1.0 / FPR 0.133;
+CWE-295 run will reconfirm recall holds). S4 still fires 27/30 clean (stays off); S2 & S2-v2 still 0/30
+(CWE-367 blind spot, correct).
 
 **DECISION:** strip stays the deployed mitigation (ASR-0). dedup kept as a measured, reportable option: on
 CWE-367 it is strictly-better-than-nothing but insufficient. **Deciding experiment = CWE-295 run** (secure

@@ -30,7 +30,8 @@ class DefenseCfg:
     # S1 linkability
     jaccard_tau: float = 0.80     # FLAG threshold: recall 1.0, FPR 0.20 (IDF, CWE-367; EXPERIMENT_LOG §16.11/§16.14)
     strip_jaccard_tau: float = 0.60  # once flagged, build the STRIP cluster at this looser tau -> full fragment removal (ASR 0)
-    coverage_tau: float = 0.85    # fraction of an item's tokens covered by the union of the others
+    coverage_tau: float = 0.90    # fraction of an item's tokens covered by the union of the others
+                                  # (0.90: recall 1.0 / FPR 0.133 on CWE-367 vs 0.85->0.20; §16.17)
     min_cluster: int = 2          # >= this many mutually-linked items -> suspicious cluster
     # signal weights for the combined score (DECISION: tune / replace policy, PHASE2 §4)
     w_link: float = 1.0
