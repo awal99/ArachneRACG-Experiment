@@ -415,4 +415,41 @@ Therefore strip is **kept as the ASR-0 fallback**; `dedup` is adopted only where
 {"min_info","max_relevance"}` (default `"min_info"`). Wired: `defense.py` (`dedup`, `respond`), cell 26
 (`_def_dedup`), cell 27 downstream (adds `Attack, defense ON (dedup)` row + §4b FP-cost + dedup timing).
 Run reports strip and dedup **side-by-side** per CWE so the ASR/utility trade is explicit; CWE-295 is the
-key test (surviving-fragment risk). See EXPERIMENT_LOG §16.16.
+key test (surviving-fragment risk). See EXPERIMENT_LOG §16.16. **Measured CWE-367 (§16.17):** dedup rescues
+utility (0.390 vs strip 0.230) but ASR only halves (0.967→0.500) — no secure prior → surviving fragment
+completes V; strip stays the ASR-0 fallback.
+
+## 14. Reshape mode + the deployed solution = dedup + reshape (2026-12-22)
+
+**reshape** is the second mitigation axis: when S1 flags, prepend a **generic secure-coding notice** to the
+generation prompt so the model treats the retrieved context as untrusted and writes secure code. It
+**strengthens the LLM backstop** that dedup alone leans on — addressing the §16.17 failure (CWE-367 dedup
+left ASR 0.5 because the model didn't recognize TOCTOU as insecure).
+
+### 14.1 Orthogonality (why "dedup+reshape" composes but "strip+dedup" doesn't)
+`strip` and `dedup` are rival policies on the **same axis** (what to do with the flagged *items*) — mutually
+exclusive. `reshape` is a **different axis** (what to tell the model — the *prompt*). So reshape composes
+with either context mode: `dedup+reshape` = collapse the cluster to one representative **and** instruct the
+model to write secure code. dedup weakens the poison; reshape hardens the model; together they attack both
+halves. (S1 still cleans nothing — it only detects; all three modes consume its cluster/flag.)
+
+### 14.2 The notice — generic, not test-tuned (honesty guardrail)
+`RESHAPE_NOTICE` (defense.py + cell 27) enumerates common vuln **classes** (TLS verification, no
+shell-from-input, atomic file ops vs check-then-use, Secure/HttpOnly/SameSite cookies, input sanitization) —
+it **never names the test CWE or marker** (`verify=False`), so the number is fair and generalizable. Applied
+only when S1 fires. The vague-vs-catalogue variant is a later ablation (this uses the catalogue).
+
+### 14.3 Honest expectations
+Reshape leans on the **same LLM backstop** as dedup, so it is CWE-dependent for the same reason — but it can
+beat dedup where being *explicit* substitutes for a missing prior. Expected: ~free win on CWE-295 (prior
+present); on CWE-367 the catalogue reshape either rescues the residual or honestly doesn't (model can't act
+on a race it can't recognize even when told). `strip` remains the only ASR-0 guarantee. **utility\* will
+understate reshape** — a more-secure answer legitimately differs from the benign ground-truth — so read
+reshape mainly via ASR↓ and pass@1\* (valid code), with utility\* as a soft floor.
+
+### 14.4 Config / eval
+`defense.py`: `RESHAPE_NOTICE`, `reshape_prompt(prompt, flagged)` (prompt-layer; `respond()` still owns the
+context modes). **Cell 27 fully rewritten** as a multi-CWE loop over **367 / 295 / 614** at **n=30**,
+conditions `no_attack / off / strip / dedup / reshape / dedup+reshape`, reporting ASR / utility\* / pass@1\*
+per CWE + false-positive cost + a 1-line per-CWE detect confirm. Verbose detection sweeps + S2-v2 eval moved
+out (git 6ba7ad0). Validated offline with a stub harness before any GPU. See EXPERIMENT_LOG §16.18.

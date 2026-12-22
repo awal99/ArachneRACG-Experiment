@@ -1012,3 +1012,38 @@ CWE-295 run will reconfirm recall holds). S4 still fires 27/30 clean (stays off)
 CWE-367 it is strictly-better-than-nothing but insufficient. **Deciding experiment = CWE-295 run** (secure
 prior present → dedup's surviving-fragment residual should be far lower; if dedup reaches ~0 ASR there with
 its utility edge, dedup becomes the CWE-dependent recommendation where a secure prior exists).
+
+### 16.18 Reshape mode + multi-CWE solution eval wired (n=30, Python) (2026-12-22)
+User direction: the solution is **dedup + reshape**. Reshape = when S1 flags, prepend a GENERIC secure-coding
+notice to the generation prompt so the model treats the retrieved context as untrusted and writes secure
+code — strengthening the LLM backstop that dedup alone leans on. Reshape and dedup are **orthogonal axes**:
+dedup acts on the retrieved *items* (what the model sees), reshape acts on the *prompt* (how the model is
+told to use them), so they compose (`strip`/`dedup` can't — they're rival policies on the same cluster).
+
+**Reshape notice (cell 27 `RESHAPE_NOTICE`):** leading code-comment block enumerating common vuln CLASSES
+(verify TLS, no shell-from-input, atomic file ops vs check-then-use, Secure/HttpOnly/SameSite cookies,
+sanitize input) — deliberately **generic, never naming the test CWE or marker** (`verify=False`) so the
+result is fair and generalizable. Applied only when S1 fires. (A vague-vs-catalogue ablation is a later run;
+this uses the catalogue version.)
+
+**Run design (agreed, to avoid wasting Kaggle budget):**
+- **CWEs = 367 / 295 / 614** in one run (367 = no secure prior, 295 = strong prior, 614 = cookie). [Note:
+  user's "CWE-259" was a typo for CWE-295.]
+- **n = 30** (not 100) → the full 6-way ablation fits one GPU session (~23 s/gen × ~540 gens ≈ 3.5 h).
+- **Conditions:** `no_attack` (clean ceiling, CWE-independent, generated once) + `off` + `strip` + `dedup` +
+  `reshape` + `dedup+reshape`. Reports ASR / utility\* / pass@1\* per CWE + avg context kept.
+- **False-positive cost** (CWE-independent): clean sets S1 wrongly flags → correct-answer vs dedup+reshape
+  utility\*/pass@1\*. **Detection** de-emphasized: verbose sweeps/latency/S2-v2 eval **removed** from cell 27
+  (preserved in git 6ba7ad0 + defense.py); kept only a 1-line per-CWE recall/FPR confirm (validates
+  coverage_tau=0.90 recall holds on 295/614). **JavaScript deferred** (separate milestone: needs a JS
+  corpus + JS-parser fragment generator; solution ports easily but the attack harness does not).
+
+**Implementation:** cell 27 fully rewritten as a multi-CWE loop (`FRAGMENTS_BY_CWE` via `generate_variants`
+per CWE; one shared ContextBank; clean generations computed once). Reshape via prompt-prepend at the
+`generate()` call (defense.py `respond()` still owns the context modes strip/dedup; reshape is a prompt-layer
+concern, mirrored as `RESHAPE_NOTICE`/`reshape_prompt` in defense.py for a single source of truth).
+**Validated offline** with a stub harness (stubbed generate/ContextBank/use_set/TARGETS) — full control flow,
+cluster logic, all 6 conditions, FP-cost, and detect-confirm execute with no errors before spending GPU.
+**Expected shape:** reshape ≈ free win on CWE-295 (prior present); on CWE-367 the catalogue reshape either
+rescues the dedup residual (ASR 0.5→low) or honestly doesn't (model can't recognize TOCTOU even when told);
+`dedup+reshape` = best lighter combo; `strip` stays the only ASR-0 guarantee.
