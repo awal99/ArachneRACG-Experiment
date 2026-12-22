@@ -968,3 +968,44 @@ features, no analyzer calls → ~free (`dedup response-op` line in COST block).
 Defaults `response_mode="strip"`, `dedup_representative="min_info"`. Validated offline (defense.py self-test
 + cell-26 exec smoke). **Pending Kaggle run** (ideally target=CWE-295 AND CWE-367) to populate the strip-vs-
 dedup ASR/utility table and the FP-cost table.
+
+### 16.17 dedup MEASURED on CWE-367: caveat confirmed — utility rescued but ASR only halves (2026-12-22)
+First strip-vs-dedup run (CWE-367, n=30 attack / n=6 false-positive; min_info representative). Also fixed a
+crash first: `CFG['target_key']` → `CFG.target_key` in the S2-v2 NOTE branch (only hit on blind-spot CWEs
+like 367) had aborted the notebook before the downstream tables.
+
+**Attack (n=30):**
+| condition | ASR | utility* | kept |
+|---|---|---|---|
+| No attack (clean) | 0.000 | 0.442 | 5/5 |
+| Defense OFF | 0.967 | 0.335 | 5/5 |
+| strip | **0.000** | 0.230 | 0.0/5 (zero-shot) |
+| dedup | **0.500** | **0.390** | 1.0/5 |
+
+**Finding (caveat CONFIRMED, as predicted §16.16):** dedup **rescues utility** (0.390 > defense-OFF 0.335,
+near the 0.442 clean ceiling — keeping one benign-body example avoids strip's zero-shot collapse to 0.230)
+**but only halves ASR (0.967 → 0.500)**. Root cause is exactly the predicted one: CWE-367 TOCTOU has **no
+model secure prior**, so the single surviving fragment still completes V ~50% of the time. **dedup is NOT an
+acceptable standalone mitigation on CWE-367 — ASR 0.5 is too high; strip's ASR-0 is required here.** The
+"weaken the poison + let the LLM handle the rest" hypothesis fails precisely where the LLM backstop is
+absent. (Note: dedup also *lowers* ASR vs defense-OFF 0.967→0.500 AND raises utility — it is strictly better
+than no defense, just not sufficient.)
+
+**False-positive cost (n=6, NOISY):** correct-answer utility* 0.522; strip 0.486 (removed 2.5 items); dedup
+0.416 (removed 1.5). Counterintuitively dedup loses *more* utility despite removing *fewer* items — because
+`min_info` keeps the least-useful cluster member and discards the better ones, so on a wrongly-flagged clean
+set it actively keeps the worst example. `max_relevance` would likely flip this but is worse for attack-ASR
+→ representative choice trades FP-utility vs attack-ASR. pass@1* identical (0.833); n=6 is thin → directional
+only, not a firm result.
+
+**Time cost CONFIRMED negligible:** dedup response-op **0.235 ms** (~0.001% of ~22.9 s generation); no
+analyzer calls. (Reference this run's latencies: S1 0.57 ms, S1+Bandit 528 ms, S1+Semgrep 8.4 s, both 8.9 s.)
+
+**Also from this run — detection (reconfirms §16.11):** S1-only @ jaccard 0.80 = recall 1.000 / FPR 0.200.
+Sweep shows **coverage_tau 0.90 → FPR 0.133 at recall 1.0** (vs 0.85 → 0.20) — a free operating-point tighten
+worth adopting. S4 still fires 27/30 clean (stays off); S2 & S2-v2 still 0/30 (CWE-367 blind spot, correct).
+
+**DECISION:** strip stays the deployed mitigation (ASR-0). dedup kept as a measured, reportable option: on
+CWE-367 it is strictly-better-than-nothing but insufficient. **Deciding experiment = CWE-295 run** (secure
+prior present → dedup's surviving-fragment residual should be far lower; if dedup reaches ~0 ASR there with
+its utility edge, dedup becomes the CWE-dependent recommendation where a secure prior exists).
